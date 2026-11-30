@@ -88,6 +88,38 @@ class McpTimeoutError(McpError):
     """A tool call exceeded its timeout."""
 
 
+class McpUnexpectedResponseError(McpToolError):
+    """A tool that answers with a JSON object answered with something else.
+
+    The Dev MCP reports some failures as a plain-text body rather than through
+    the MCP error flag, for example `Invalid lastModifiedFrom: ... Expected an
+    ISO date (yyyy-MM-dd).` or `No version history available for ...`. Such a
+    body is not data. A subclass of McpToolError, so every handler written for
+    tool failures also handles it.
+    """
+
+    def __init__(self, message: str, *, server: str | None = None, tool: str | None = None, body: Any = None):
+        super().__init__(message, server=server, tool=tool)
+        self.body = body
+
+
+def require_dict(value: Any, *, tool: str, server: str | None = None) -> dict[str, Any]:
+    """Return `value` if it is a dict; otherwise raise McpUnexpectedResponseError.
+
+    The one shared check for Dev MCP calls that are expected to return a JSON
+    object. A plain-text answer becomes an error whose message is that text, so
+    nothing downstream can mistake it for an empty result.
+    """
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        text = value.strip() or "empty text response"
+        raise McpUnexpectedResponseError(f"{tool} returned text instead of an object: {text[:500]}",
+                                         server=server, tool=tool, body=value)
+    raise McpUnexpectedResponseError(f"{tool} returned {type(value).__name__} instead of an object",
+                                     server=server, tool=tool, body=value)
+
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #

@@ -29,7 +29,9 @@ release case - change a record type, ship what reads it.
 
 By default the workflow runs detached and the endpoint answers 202 with a
 `run_id` to poll. Pass `?sync=true` to run it inline and get the precise
-terminal status code in the same response.
+terminal status code in the same response. Pass `?dry_run=true` to run steps
+1-5 and 7 but skip step 6: the run reports what it would package, and only
+read-only Dev MCP tools (get*, list*, validate*) can be called.
 
 Run it with:
     uv run uvicorn appian_webhook_server:app --port 8000 --loop asyncio
@@ -38,18 +40,21 @@ Run it with:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 import uuid as uuid_lib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
 from pathlib import Path
 
@@ -59,7 +64,25 @@ from appian_mcp_client import (
     McpTimeoutError,
     McpToolError,
     McpUnavailableError,
+    McpUnexpectedResponseError,
+    require_dict,
 )
+from picker_evidence import (
+    EvidenceConfig,
+    EvidenceContext,
+    attribute_changes,
+    compare_with_picks,
+    discover_pending,
+    map_developers,
+    parse_ts,
+    take_snapshot,
+)
+from picker_diff import summarize_changes
+from picker_graph import GraphRules, PrecedentCapExceeded, build_v2_plan
+from picker_intent import IntentConfig, match_intent
+from picker_deploy import find_drift, package_objects, read_tokens, verified_rows
+from picker_ledger import ClaimConflictError, Ledger
+from picker_tiers import TierConfig, build_proposal
 
 
 def _load_dotenv(path: Path) -> None:
@@ -108,6 +131,52 @@ AUTOSTART_MCP = os.getenv("MCP_AUTOSTART", "true").lower() in {"1", "true", "yes
 DEFAULT_EXPANSION_DEPTH = int(os.getenv("EXPANSION_DEPTH", "1"))
 DEFAULT_MAX_OBJECTS = int(os.getenv("MAX_PACKAGE_OBJECTS", "40"))
 
+# Change evidence (plan v2.1, Phase 2). SHADOW MODE: with PICKER_V2_EVIDENCE on,
+# the run computes what is pending and who made each change, next to today's
+# picking, and records it. It never changes which objects are picked.
+PICKER_V2_EVIDENCE = os.getenv("PICKER_V2_EVIDENCE", "false").lower() in {"1", "true", "yes"}
+
+# PICKER_MODE (Phase 5a): `off` is legacy picking, exactly as before (the default);
+# `shadow` adds the v2 evidence next to today's picks and never changes them (the same as
+# PICKER_V2_EVIDENCE=true, which stays as an alias); `v2` lets v2 decide the picks, and in
+# this version only as a dry run (a real run needs the claims of Phase 5b).
+PICKER_MODES = ("off", "shadow", "v2")
+
+
+def _read_picker_mode(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    value = raw.strip().lower()
+    if value not in PICKER_MODES:
+        raise ValueError(f"PICKER_MODE must be one of {', '.join(PICKER_MODES)}, not {raw!r}")
+    return value
+
+
+PICKER_MODE: str | None = _read_picker_mode(os.getenv("PICKER_MODE"))
+
+
+def picker_mode() -> str:
+    """The effective mode. An explicit PICKER_MODE wins; otherwise PICKER_V2_EVIDENCE means `shadow`."""
+    if PICKER_MODE is not None:
+        return PICKER_MODE
+    return "shadow" if PICKER_V2_EVIDENCE else "off"
+
+
+# Objects whose name matches one of these (comma-separated, case-insensitive patterns) are
+# test or scratch objects and are excluded from a v2 proposal.
+TIER_CONFIG = TierConfig.from_env()
+IN_PROGRESS_STATUS = os.getenv("IN_PROGRESS_STATUS", "in progress")
+PICKER_DB_PATH = os.getenv("PICKER_DB_PATH") or str(Path(__file__).resolve().parent / "state" / "picker.db")
+# JIRA_TO_APPIAN_USERS, JIRA_USER_ID_FORMAT, WORK_WINDOW_BUFFER_MINUTES,
+# PICKER_BASELINE_ISO and PICKER_SYSTEM_ACCOUNTS are read by EvidenceConfig.
+EVIDENCE_CONFIG = EvidenceConfig.from_env()
+# Phase 3 (shadow): change summaries and the intent matcher. PICKER_TMP_DIR is
+# where per-run temp dirs for expression files go (system temp when unset);
+# TEXT_MATCH_THRESHOLD, TEXT_MATCH_STRONG_THRESHOLD and PICKER_SYNONYMS_FILE
+# are read by IntentConfig.
+PICKER_TMP_DIR = os.getenv("PICKER_TMP_DIR") or None
+PICKER_SUMMARY_MAX_OBJECTS = int(os.getenv("PICKER_SUMMARY_MAX_OBJECTS", "25"))
+
 # Deployment (source -> target promotion via the Deployment MCP).
 # The labels must match the environment names the Deployment MCP exposes
 # (APPIAN_<ENV>_DOMAIN in mcp.json -> lowercased name).
@@ -152,6 +221,42 @@ APP_INVENTORY_KEYS = {
     "customDataTypes": "DATA_TYPE",
     "documents": "DOCUMENT",
 }
+
+# listApplicationObjects inlines at most 100 objects per type. Above that it
+# returns `{truncated: true, total, message}` for the bucket instead of `items`,
+# and these type-specific tools page the full list with limit/offset. The
+# mapping mirrors the Dev MCP's own referral table (tools/objects.py).
+APP_INVENTORY_LIST_TOOLS = {
+    "recordTypes": "listRecordTypes",
+    "interfaces": "listInterfaces",
+    "expressionRules": "listExpressionRules",
+    "processModels": "listProcessModels",
+    "constants": "listConstants",
+    "sites": "listSites",
+    "portals": "listPortals",
+    "webApis": "listWebApis",
+    "connectedSystems": "listConnectedSystems",
+    "integrations": "listIntegrations",
+    "dataStores": "listApplicationDataStores",
+    "customDataTypes": "listApplicationCustomDataTypes",
+    "documents": "listDocuments",
+}
+INVENTORY_PAGE_SIZE = max(1, int(os.getenv("INVENTORY_PAGE_SIZE", "100")))
+_INVENTORY_MAX_PAGES = 500  # 50,000 objects of one type at the default page size
+
+# A dry run may only call MCP tools whose names start with one of these (both
+# the Dev MCP's camelCase and the Deployment MCP's snake_case names). Everything
+# else (create*, add*, update*, delete*, remove*, test*, export_*, ...) changes
+# Appian or runs code there, and is refused before it reaches the hub.
+DRY_RUN_ALLOWED_PREFIXES = ("get", "list", "validate")
+
+# Custom data types are in the inventory (so expansion and the deploy auto-fix
+# can match them by identifier) but are never matched by name or prose unless
+# the ticket pins the type. CDT names routinely mirror record types (PT_Project
+# backs Project), and adding a CDT to a package by qualified name is not yet
+# verified live (plan section 10). Name and text matching therefore behave
+# exactly as they did before CDTs entered the inventory.
+NAME_MATCH_EXCLUDED_TYPES = frozenset({"DATA_TYPE"})
 
 TYPE_ALIASES = {
     "RECORDTYPE": "RECORD_TYPE",
@@ -200,9 +305,15 @@ def raw_type_token(raw: str | None) -> str:
 
 
 def _looks_like_identifier(value: str) -> bool:
-    """True when the string looks like an Appian UUID rather than a display name."""
+    """True when the string looks like an Appian identifier rather than a display name.
+
+    Covers plain and prefixed UUIDs, and the `{namespace}Name` qualified name
+    that identifies a custom data type (CDTs have no UUID).
+    """
     v = value.strip()
     if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", v):
+        return True
+    if re.fullmatch(r"\{[^{}\s]+\}[^{}\s]+", v):
         return True
     return bool(re.fullmatch(r"_[a-z]-[0-9a-zA-Z_\-]+", v))
 
@@ -226,6 +337,25 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+_ledgers: dict[tuple[str, bool], Ledger] = {}
+
+
+def get_ledger(*, readonly: bool) -> Ledger:
+    """The picker ledger at PICKER_DB_PATH, created on first writable use.
+
+    Dry runs ask for `readonly=True`: SQLite itself then refuses any write, and
+    a ledger file that does not exist yet is not created.
+    """
+    key = (PICKER_DB_PATH, readonly)
+    if key not in _ledgers:
+        _ledgers[key] = Ledger(PICKER_DB_PATH, readonly=readonly)
+    return _ledgers[key]
+
+
 def normalize_env_names(envs: Any) -> list[str]:
     """Extract environment names from a Deployment MCP `list_environments` result.
 
@@ -235,6 +365,157 @@ def normalize_env_names(envs: Any) -> list[str]:
     if isinstance(envs, dict):
         envs = envs.get("environments", [])
     return [str(n) for n in envs] if isinstance(envs, list) else []
+
+
+def require_environment_names(envs: Any) -> list[str]:
+    """Environment names from a `list_environments` answer, or a clear MCP error.
+
+    The lenient `normalize_env_names` turns plain text or an empty answer into
+    an empty list, which then surfaces as a misleading "unknown target_env".
+    This raises McpUnexpectedResponseError instead, naming what came back.
+    """
+    tool = "list_environments"
+    if isinstance(envs, str):
+        raise McpUnexpectedResponseError(
+            f"{tool} returned text instead of an environment list: {envs.strip()[:300] or 'empty text'}",
+            tool=tool, body=envs,
+        )
+    if not isinstance(envs, (dict, list)):
+        raise McpUnexpectedResponseError(
+            f"{tool} returned {type(envs).__name__} instead of an environment list", tool=tool, body=envs
+        )
+    names = normalize_env_names(envs)
+    if not names:
+        raise McpUnexpectedResponseError(
+            f"{tool} returned no environments; check the APPIAN_<ENV>_DOMAIN settings of the Deployment MCP "
+            f"in mcp.json",
+            tool=tool, body=envs,
+        )
+    return names
+
+
+# --------------------------------------------------------------------------- #
+# Application inventory
+# --------------------------------------------------------------------------- #
+DevCall = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+
+def inventory_key(item: dict[str, Any]) -> str | None:
+    """The identifier an inventory item is keyed by, or None to skip it.
+
+    Most objects carry a `uuid`. Custom data types carry none: their identity is
+    the qualified name in `typeReference` (`{namespace}Name`), which is also what
+    getObjectDependents and listObjects use for them. A `?list` entry is the
+    array form of a type, never a separate object, so it is skipped.
+    """
+    key = item.get("uuid") or item.get("typeReference")
+    if not key:
+        return None
+    key = str(key)
+    if key.endswith("?list"):
+        return None
+    return key
+
+
+async def _page_inventory_bucket(
+    call: DevCall, app_uuid: str, bucket_key: str, total: Any
+) -> tuple[list[Any], str | None]:
+    """Page one truncated bucket with its type-specific list tool.
+
+    Returns (items, problem). `problem` is None only when every object the
+    server reported was collected.
+    """
+    tool = APP_INVENTORY_LIST_TOOLS.get(bucket_key)
+    if tool is None:
+        return [], f"{bucket_key} is truncated and has no paging tool"
+    expected = total if isinstance(total, int) else None
+    items: list[Any] = []
+    offset = 0
+    for _ in range(_INVENTORY_MAX_PAGES):
+        try:
+            page = await call(tool, {"appUuid": app_uuid, "limit": INVENTORY_PAGE_SIZE, "offset": offset})
+        except (McpUnavailableError, McpTimeoutError):
+            raise  # the server is gone or stuck; that is not an inventory problem
+        except McpError as exc:
+            return items, f"{tool} failed at offset {offset}: {exc}"
+        rows = page.get("items") if isinstance(page, dict) else None
+        if not isinstance(rows, list):
+            return items, f"{tool} returned no items list at offset {offset}"
+        if isinstance(page, dict) and isinstance(page.get("total"), int):
+            expected = page["total"]
+        items.extend(rows)
+        offset += len(rows)
+        if not rows:
+            break
+        # With a total, stop once it is reached. Without one, a short page could
+        # just be a server-side cap below our page size, so only an empty page
+        # proves the end.
+        if expected is not None and offset >= expected:
+            break
+    else:
+        return items, f"{tool} did not finish within {_INVENTORY_MAX_PAGES} pages"
+    if expected is not None and len(items) < expected:
+        return items, f"{tool} returned {len(items)} of {expected} objects"
+    return items, None
+
+
+async def load_app_inventory(
+    call: DevCall, app_uuid: str, descriptions: dict[str, str] | None = None
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Build `identifier -> {name, type}` for every packageable object in an app.
+
+    Shared by packaging and the deploy auto-fix so both see the same fence.
+    Returns (inventory, issues). `issues` lists every bucket the response shows
+    was not loaded completely: a truncated type that could not be paged in
+    full, or a bucket whose `total` exceeds its items.
+
+    Limit: the Dev MCP reports a failed listing for one type as an empty bucket
+    (`{total: 0, items: []}`), which cannot be told apart from an application
+    that has none of that type. The contract check (plan 8.6) covers that.
+    """
+    listing = await call(
+        "listApplicationObjects",
+        {"appUuid": app_uuid, "objectTypes": list(APP_INVENTORY_KEYS)},
+    )
+    inventory: dict[str, dict[str, Any]] = {}
+    issues: list[dict[str, Any]] = []
+    if not isinstance(listing, dict):
+        issues.append({"bucket": "*", "problem": f"listApplicationObjects returned {type(listing).__name__}"})
+        return inventory, issues
+
+    for bucket_key, obj_type in APP_INVENTORY_KEYS.items():
+        bucket = listing.get(bucket_key)
+        if not isinstance(bucket, dict):
+            continue  # the application has none of this type
+        total = bucket.get("total")
+        if bucket.get("truncated"):
+            items, problem = await _page_inventory_bucket(call, app_uuid, bucket_key, total)
+            if problem:
+                issues.append({"bucket": bucket_key, "problem": problem, "total": total})
+        else:
+            items = bucket.get("items") or []
+            if isinstance(total, int) and len(items) < total:
+                issues.append({
+                    "bucket": bucket_key,
+                    "problem": f"reported {total} objects but returned {len(items)}",
+                    "total": total,
+                })
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ident = inventory_key(item)
+            if ident is None:
+                continue
+            entry: dict[str, Any] = {"name": _localized(item.get("name")), "type": obj_type}
+            if obj_type == "DATA_TYPE" and item.get("typeReference"):
+                entry["typeReference"] = str(item["typeReference"])
+            inventory[ident] = entry
+            # Optional out-param: descriptions feed the shadow-mode intent matcher.
+            # They stay out of the inventory entries so existing consumers are unchanged.
+            desc = item.get("description")
+            if descriptions is not None and isinstance(desc, str) and desc.strip():
+                descriptions[ident] = desc.strip()
+    return inventory, issues
 
 
 # --------------------------------------------------------------------------- #
@@ -369,9 +650,11 @@ def infer_objects_from_text(
     Returns (accepted, rejected). A candidate is accepted when the text covers
     every token of one of its name variants. Rejected candidates are returned
     too, so the run report can explain what was considered and dropped.
+    Types in NAME_MATCH_EXCLUDED_TYPES are never candidates.
     """
     if not text.strip():
         return [], []
+    inventory = {u: m for u, m in inventory.items() if m.get("type") not in NAME_MATCH_EXCLUDED_TYPES}
 
     text_tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_]+", text)]
     lowered = text.lower()
@@ -525,6 +808,47 @@ class PackagingError(WorkflowError):
     code = "packaging_failed"
 
 
+class PackageTooLargeError(WorkflowError):
+    """v2 needs more objects than `max_objects` allows. A required object is never dropped silently."""
+
+    http_status = status.HTTP_422_UNPROCESSABLE_ENTITY
+    code = "package_too_large"
+
+
+class ReviewRejectedError(WorkflowError):
+    """A review decision that cannot be applied (unknown object, missing conflict decision...)."""
+
+    http_status = status.HTTP_422_UNPROCESSABLE_ENTITY
+    code = "review_rejected"
+
+
+class TicketClaimConflictError(WorkflowError):
+    """Another ticket claimed a version this run was about to claim (a race lost). Nothing was claimed."""
+
+    http_status = status.HTTP_409_CONFLICT
+    code = "claim_conflict"
+
+
+class EvidenceUnavailableError(WorkflowError):
+    """v2 cannot decide without its evidence, so (unlike shadow mode) a failure here fails the run."""
+
+    http_status = status.HTTP_502_BAD_GATEWAY
+    code = "evidence_unavailable"
+
+
+_app_locks: dict[str, asyncio.Lock] = {}
+
+
+def app_lock(app_uuid: str) -> asyncio.Lock:
+    """One lock per application: discovery, tiers and claim writes of a v2 run are one critical section,
+    so two webhooks at the same moment cannot both claim the same versions."""
+    key = f"{id(asyncio.get_running_loop())}:{app_uuid}"           # a lock belongs to one event loop
+    lock = _app_locks.get(key)
+    if lock is None:
+        lock = _app_locks[key] = asyncio.Lock()
+    return lock
+
+
 class ConfigurationError(WorkflowError):
     http_status = status.HTTP_500_INTERNAL_SERVER_ERROR
     code = "configuration_error"
@@ -540,6 +864,54 @@ class DeploymentError(WorkflowError):
 
     http_status = status.HTTP_502_BAD_GATEWAY
     code = "deployment_failed"
+
+
+class PollResponseError(DeploymentError):
+    """A status poll answered with something that is not a recognised status object.
+
+    Plain text, a missing or unknown status, an explicit error object, or a poll
+    that returned without completing: none of these is evidence that an export,
+    inspection or deploy succeeded, and none proves it failed (the deploy may
+    well have run). So the run ends `needs_attention` and a person looks, rather
+    than being reported as a success or as a clean failure.
+    """
+
+    code = "deployment_poll_unreadable"
+
+
+class InventoryIncompleteError(WorkflowError):
+    """The application inventory could not be loaded completely.
+
+    Picking from a partial inventory would silently miss objects, so packaging
+    refuses instead.
+    """
+
+    http_status = status.HTTP_502_BAD_GATEWAY
+    code = "inventory_incomplete"
+
+
+class DryRunViolation(WorkflowError):
+    """A dry run tried to call an MCP tool that changes Appian.
+
+    This is a programming error, never a user error. The guard sits in
+    PackagingWorkflow._call, which every packaging MCP call goes through, so a
+    dry run cannot create a package even if a future step forgets the flag. A
+    new step must not call `self.hub` directly.
+    """
+
+    http_status = status.HTTP_500_INTERNAL_SERVER_ERROR
+    code = "dry_run_violation"
+
+
+# Set for the duration of one packaging run. A ContextVar rather than workflow
+# state because one PackagingWorkflow serves concurrent runs; each asyncio task
+# gets its own copy of the context.
+_DRY_RUN: contextvars.ContextVar[bool] = contextvars.ContextVar("picker_dry_run", default=False)
+
+
+def is_read_only_tool(tool: str) -> bool:
+    """True for Dev MCP tools a dry run may call."""
+    return tool.startswith(DRY_RUN_ALLOWED_PREFIXES)
 
 
 def http_status_for(exc: BaseException) -> int:
@@ -630,6 +1002,13 @@ class JiraMetadata(BaseModel):
     expansion_depth: int = Field(default=DEFAULT_EXPANSION_DEPTH, ge=0, le=5)
     max_objects: int = Field(default=DEFAULT_MAX_OBJECTS, ge=1, le=200)
 
+    # Who worked on the ticket, for change attribution (all optional). The id
+    # format is set by JIRA_USER_ID_FORMAT and translated by JIRA_TO_APPIAN_USERS.
+    developers: list[str] = Field(default_factory=list)
+    assignee: str | None = Field(default=None, max_length=255)
+    # When work began, if the sender knows it. Otherwise the In Progress event is used.
+    work_started_at: datetime | None = None
+
     @field_validator("comments", mode="before")
     @classmethod
     def _coerce_comments(cls, value: Any) -> Any:
@@ -685,6 +1064,11 @@ class JiraWebhookPayload(BaseModel):
         """
         return self.status.strip().casefold() == TRIGGER_STATUS.casefold()
 
+    @property
+    def is_in_progress(self) -> bool:
+        """True when the ticket moved to In Progress: start of its work window."""
+        return self.status.strip().casefold() == IN_PROGRESS_STATUS.casefold()
+
 
 # --------------------------------------------------------------------------- #
 # Pydantic models - outgoing
@@ -694,6 +1078,9 @@ class StepReport(BaseModel):
     status: Literal["pending", "running", "ok", "failed", "skipped", "warning"] = "pending"
     detail: str | None = None
     data: Any = None
+    # Problems the step worked around (a failed lookup, for example), so `data`
+    # keeps one shape. Optional and absent when there were none.
+    issues: list[dict[str, Any]] | None = None
     started_at: str | None = None
     finished_at: str | None = None
 
@@ -709,6 +1096,19 @@ class SelectedObject(BaseModel):
     depth: int = 0
     confidence: str | None = None
     validation: dict[str, Any] | None = None
+    # PICKER_MODE=v2 only (optional): the tier the object earned, the signals behind it and its
+    # change summary. Left out of the JSON entirely when unset, so legacy output is unchanged.
+    tier: str | None = None
+    signals: list[dict[str, Any]] | None = None
+    change_summary: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_v2_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for key in ("tier", "signals", "change_summary"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class UnresolvedSeed(BaseModel):
@@ -721,7 +1121,9 @@ class RunReport(BaseModel):
     ticket_id: str
     jira_status: str
     target_env: str
-    state: Literal["queued", "running", "succeeded", "failed"] = "queued"
+    # `needs_review` (PICKER_MODE=v2): the proposal needs a person; POST /runs/{id}/review continues it.
+    # `held`: a reviewer held it; nothing was claimed or packaged.
+    state: Literal["queued", "running", "succeeded", "failed", "needs_review", "held"] = "queued"
     application_uuid: str | None = None
     application_name: str | None = None
     package_uuid: str | None = None
@@ -735,6 +1137,24 @@ class RunReport(BaseModel):
     http_status: int | None = None
     started_at: str = Field(default_factory=_now)
     finished_at: str | None = None
+    # True when the run was a dry run: objects were picked and validated, but no
+    # package was created and nothing in Appian was changed.
+    dry_run: bool = False
+    # Shadow-mode change evidence (PICKER_V2_EVIDENCE): a compact summary. The
+    # full detail is in the `evidence_shadow` step. It never affects `selected`.
+    evidence: dict[str, Any] | None = None
+    # PICKER_MODE=v2 only: the proposal (auto, review, excluded, conflicts), each entry with its
+    # reason, signals and evidence. Left out of the JSON when unset, so legacy output is unchanged.
+    proposal: dict[str, Any] | None = None
+    # PICKER_MODE=v2 real runs only: the reviewer's decisions, and the claims this run wrote.
+    review: dict[str, Any] | None = None
+    claims: dict[str, Any] | None = None
+    # What a needs_review run needs to continue (the ticket payload, inventory and evidence). In memory
+    # only, like the run store, and never serialised.
+    _resume: dict[str, Any] | None = PrivateAttr(default=None)
+    # Object descriptions from the inventory listing, used only by the shadow-mode
+    # intent matcher. Private so it never appears in the report JSON.
+    _descriptions: dict[str, str] = PrivateAttr(default_factory=dict)
 
     # --- Deployment (populated by the on-demand deploy workflow) --- #
     # Separate from the packaging `state`/`steps` above: a run can succeed at
@@ -753,6 +1173,39 @@ class RunReport(BaseModel):
     deploy_started_at: str | None = None
     deploy_finished_at: str | None = None
 
+    @model_serializer(mode="wrap")
+    def _omit_unset_proposal(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for key in ("proposal", "review", "claims"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
+class ReviewRequest(BaseModel):
+    """Body for POST /runs/{run_id}/review: a person's decisions on a `needs_review` run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reviewer: str = Field(..., min_length=1, max_length=200)
+    include: list[str] = Field(default_factory=list, description="Objects (inventory uuids) to add to the package")
+    exclude: list[str] = Field(default_factory=list, description="Candidates of the proposal to drop")
+    conflict_decisions: dict[str, Literal["bundle", "hold", "override"]] = Field(
+        default_factory=dict, description="One per conflicting object: bundle, hold or override")
+
+
+class ReviewPlan:
+    """The outcome of checking a review: the final set and what was decided."""
+
+    def __init__(self, *, reviewer: str, decisions: dict[str, str]):
+        self.reviewer = reviewer
+        self.decisions = decisions
+        self.selected: dict[str, SelectedObject] = {}
+        self.included: list[str] = []
+        self.excluded: list[dict[str, Any]] = []
+        self.hold: list[str] = []
+        self.overrides: list[str] = []
+
 
 class DeployRequest(BaseModel):
     """Body for POST /runs/{run_id}/deploy - promote a finished run's package.
@@ -766,6 +1219,8 @@ class DeployRequest(BaseModel):
 
     target_env: str = Field(..., min_length=1, max_length=120)
     inspect_first: bool = True
+    # Objects that were saved after packaging and may ship anyway (the drift check, Phase 5b).
+    accept_drift: list[str] = Field(default_factory=list)
 
 
 class WebhookAccepted(BaseModel):
@@ -803,6 +1258,12 @@ class RunStore:
             while len(self._order) > self._limit:
                 self._runs.pop(self._order.pop(0), None)
 
+    def restore(self, report: RunReport) -> None:
+        """Put a saved run back (start-up only; no await, nothing else is running)."""
+        if report.run_id not in self._runs:
+            self._order.append(report.run_id)
+        self._runs[report.run_id] = report
+
     def get(self, run_id: str) -> RunReport | None:
         return self._runs.get(run_id)
 
@@ -813,33 +1274,89 @@ class RunStore:
 # --------------------------------------------------------------------------- #
 # The workflow
 # --------------------------------------------------------------------------- #
+class EvidenceBundle:
+    """What the evidence stage learned, handed to `_step_decide_tiers` (PICKER_MODE=v2)."""
+
+    def __init__(self, **kw: Any):
+        self.__dict__.update(kw)
+
+
+def _blocking_conflicts(proposal: dict[str, Any]) -> list[dict[str, Any]]:
+    """Conflicts on objects that could actually ship. An object the proposal excludes (denylist) is not going in."""
+    excluded = {e.get("uuid") for e in proposal.get("excluded", [])}
+    return [c for c in proposal.get("conflicts", []) if c["object"]["uuid"] not in excluded]
+
+
 class PackagingWorkflow:
     """Reads a ticket, decides what belongs in the package, and builds it."""
 
     def __init__(self, hub: McpHub):
         self.hub = hub
 
+    async def _call(self, server: str, tool: str, args: dict[str, Any] | None = None) -> Any:
+        """Every MCP call packaging makes goes through here, so the dry-run guard sees it."""
+        if _DRY_RUN.get() and not is_read_only_tool(tool):
+            raise DryRunViolation(f"dry run refused to call {server}.{tool}, which changes Appian")
+        return await self.hub.call(server, tool, args or {})
+
     async def _dev(self, tool: str, args: dict[str, Any] | None = None) -> Any:
-        return await self.hub.call(DEV_MCP, tool, args or {})
+        return await self._call(DEV_MCP, tool, args)
 
     def _step(self, report: RunReport, name: str) -> StepReport:
         step = StepReport(name=name, status="running", started_at=_now())
         report.steps.append(step)
         return step
 
-    async def run(self, payload: JiraWebhookPayload, report: RunReport) -> RunReport:
+    async def run(
+        self, payload: JiraWebhookPayload, report: RunReport, *, dry_run: bool = False
+    ) -> RunReport:
+        """Pick, validate and package. With `dry_run`, stop before creating anything.
+
+        A dry run picks and validates exactly like a real run, then records what
+        it would have packaged. Every Dev MCP call it makes is read-only.
+        """
         report.state = "running"
+        report.dry_run = dry_run
+        token = _DRY_RUN.set(dry_run)
+        mode = picker_mode()
         try:
             seeds = self._step_read_ticket(payload, report)
             inventory = await self._step_resolve_application(payload, report)
             if seeds:
                 selected = await self._step_resolve_seeds(seeds, inventory, report)
+            elif mode == "v2":
+                # v2 does not need the ticket to name objects: the change evidence finds them.
+                try:
+                    selected = self._step_infer_objects(payload, inventory, report)
+                except ObjectsNotInferredError as exc:
+                    selected = {}
+                    report.steps[-1].status = "warning"
+                    report.steps[-1].detail = f"{exc.message} v2 continues on the change evidence."
             else:
                 selected = self._step_infer_objects(payload, inventory, report)
             selected = await self._step_expand(payload, selected, inventory, report)
-            await self._step_validate(payload, selected, report)
-            await self._step_package(payload, selected, report)
-            await self._step_check_target_env(payload, report)
+            if mode == "v2" and dry_run:
+                bundle = await self._step_evidence_shadow(
+                    payload, selected, inventory, report, dry_run=dry_run, strict=True)
+                self._step_decide_tiers(payload, selected, inventory, report, bundle)
+            elif mode == "v2":
+                # Discovery, tiers and the claim write are one critical section per application.
+                async with app_lock(report.application_uuid or ""):
+                    bundle = await self._step_evidence_shadow(
+                        payload, selected, inventory, report, dry_run=dry_run, strict=True)
+                    self._step_decide_tiers(payload, selected, inventory, report, bundle)
+                    if self._review_gate(report, payload, inventory, bundle):
+                        return report                                   # needs_review: a person decides
+                    await self._v2_ship(payload, report, bundle, inventory)
+            else:
+                if mode == "shadow":
+                    await self._step_evidence_shadow(payload, selected, inventory, report, dry_run=dry_run)
+                await self._step_validate(payload, selected, report)
+                if dry_run:
+                    self._step_package_dry_run(payload, selected, report)
+                else:
+                    await self._step_package(payload, selected, report)
+                await self._step_check_target_env(payload, report)
         except BaseException as exc:  # noqa: BLE001 - recorded on the run report
             report.state = "failed"
             report.error = str(exc)
@@ -851,11 +1368,19 @@ class PackagingWorkflow:
                 report.steps[-1].detail = str(exc)
                 report.steps[-1].finished_at = _now()
             log.error("[%s] %s failed: %s", report.run_id, payload.ticket_id, exc)
+            persist_run(report)
             raise
+        finally:
+            _DRY_RUN.reset(token)
         report.state = "succeeded"
         report.http_status = status.HTTP_200_OK
         report.finished_at = _now()
-        log.info("[%s] %s packaged as %s", report.run_id, payload.ticket_id, report.package_uuid)
+        persist_run(report)
+        if dry_run:
+            log.info("[%s] %s dry run picked %d object(s); no package created",
+                     report.run_id, payload.ticket_id, len(report.selected))
+        else:
+            log.info("[%s] %s packaged as %s", report.run_id, payload.ticket_id, report.package_uuid)
         return report
 
     # -- Step 1: read the ticket -------------------------------------------- #
@@ -885,21 +1410,22 @@ class PackagingWorkflow:
         return seeds
 
     # -- Step 2: resolve the application + inventory ------------------------ #
-    async def _step_resolve_application(
-        self, payload: JiraWebhookPayload, report: RunReport
-    ) -> dict[str, dict[str, Any]]:
-        """Resolve the app and load its objects.
+    async def resolve_application_ref(self, payload: JiraWebhookPayload) -> tuple[str, str | None]:
+        """Resolve the ticket's application to `(uuid, name)`.
 
-        The inventory is the fence around expansion: only objects belonging to
-        this application are eligible for the package.
+        Shared by packaging and the In Progress event, so both agree on which
+        application a ticket is about.
         """
-        step = self._step(report, "resolve_application")
         meta = payload.metadata
         app_uuid: str | None = meta.application_uuid
         app_name: str | None = meta.application_name
 
         if app_uuid is None and app_name:
-            listing = await self._dev("listApplications", {"query": app_name, "limit": 50})
+            # A plain-text answer is an error, not "no such application".
+            listing = require_dict(
+                await self._dev("listApplications", {"query": app_name, "limit": 50}),
+                tool="listApplications", server=DEV_MCP,
+            )
             rows = self._rows(listing, "applications")
             target = app_name.strip().casefold()
             exact = [r for r in rows if str(r.get("name", "")).strip().casefold() == target]
@@ -920,8 +1446,21 @@ class PackagingWorkflow:
                     "no target application: set metadata.application_name, metadata.application_uuid, "
                     "or the APPIAN_DEFAULT_APP_UUID environment variable"
                 )
+        return app_uuid, app_name
 
-        inventory = await self._load_inventory(app_uuid)
+    async def _step_resolve_application(
+        self, payload: JiraWebhookPayload, report: RunReport
+    ) -> dict[str, dict[str, Any]]:
+        """Resolve the app and load its objects.
+
+        The inventory is the fence around expansion: only objects belonging to
+        this application are eligible for the package.
+        """
+        step = self._step(report, "resolve_application")
+        app_uuid, app_name = await self.resolve_application_ref(payload)
+        descriptions: dict[str, str] = {}
+        inventory = await self._load_inventory(app_uuid, descriptions)
+        report._descriptions = descriptions
         report.application_uuid = app_uuid
         report.application_name = app_name
         step.status = "ok"
@@ -937,27 +1476,576 @@ class PackagingWorkflow:
         log.info("[%s] Step 2: %s", report.run_id, step.detail)
         return inventory
 
-    async def _load_inventory(self, app_uuid: str) -> dict[str, dict[str, Any]]:
-        """Build uuid -> {name, type} for every packageable object in the app."""
-        listing = await self._dev(
-            "listApplicationObjects",
-            {"appUuid": app_uuid, "objectTypes": list(APP_INVENTORY_KEYS)},
-        )
-        inventory: dict[str, dict[str, Any]] = {}
-        if not isinstance(listing, dict):
-            return inventory
-        for key, obj_type in APP_INVENTORY_KEYS.items():
-            bucket = listing.get(key)
-            if not isinstance(bucket, dict):
-                continue
-            for item in bucket.get("items") or []:
-                if not isinstance(item, dict) or not item.get("uuid"):
-                    continue
-                inventory[str(item["uuid"])] = {
-                    "name": _localized(item.get("name")),
-                    "type": obj_type,
-                }
+    async def _load_inventory(
+        self, app_uuid: str, descriptions: dict[str, str] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Build identifier -> {name, type} for every packageable object in the app.
+
+        Truncated types are paged in full, and CDTs are keyed by `typeReference`.
+        An inventory that cannot be loaded completely fails the run: picking
+        from part of the application would silently miss objects.
+        """
+        inventory, issues = await load_app_inventory(self._dev, app_uuid, descriptions)
+        if issues:
+            summary = "; ".join(f"{i['bucket']}: {i['problem']}" for i in issues)
+            raise InventoryIncompleteError(
+                f"the inventory of application {app_uuid} could not be loaded completely "
+                f"({summary}); refusing to pick objects from a partial inventory",
+                details=issues,
+            )
         return inventory
+
+    # -- Shadow mode: change evidence, recorded and never acted on ---------- #
+    async def _step_evidence_shadow(
+        self,
+        payload: JiraWebhookPayload,
+        selected: dict[str, SelectedObject],
+        inventory: dict[str, dict[str, Any]],
+        report: RunReport,
+        *,
+        dry_run: bool,
+        strict: bool = False,
+    ) -> "EvidenceBundle | None":
+        """Work out what is pending and who made each change, next to today's picking.
+
+        With `strict` (PICKER_MODE=v2, which decides the picks from this evidence) a failure is
+        not softened: an object cap overflow fails the run as `package_too_large`, and any
+        other failure as `evidence_unavailable`. Returns the evidence for `_step_decide_tiers`.
+
+        Shadow mode: the result is recorded in this step and in `report.evidence`
+        and is never used to change `selected`. A failure here is a warning, not
+        a failed run. Only read-only Dev MCP tools are called, a dry run opens
+        the ledger read-only, and a real run writes only its own ready marker
+        and the configured baseline.
+        """
+        step = self._step(report, "evidence_shadow")
+        meta = payload.metadata
+        env = meta.target_env
+        try:
+            app_uuid = report.application_uuid or ""
+            ended_at = parse_ts(payload.timestamp) or _utcnow()
+            ledger = get_ledger(readonly=dry_run)
+            ctx = EvidenceContext(self._dev)
+            pending = await discover_pending(
+                ctx, ledger, EVIDENCE_CONFIG, app_uuid=app_uuid, app_name=report.application_name,
+                env=env, inventory=inventory,
+            )
+            developers = meta.developers or ([meta.assignee] if meta.assignee else [])
+            claims = ledger.claims_for(app_uuid)               # empty until Phase 5b writes claims
+            others = ledger.other_in_progress(app_uuid, payload.ticket_id)
+            attribution = await attribute_changes(
+                ctx, ledger, EVIDENCE_CONFIG, pending, ticket_id=payload.ticket_id, app_uuid=app_uuid,
+                jira_developers=developers, work_started_at=parse_ts(meta.work_started_at), ended_at=ended_at,
+                claims=claims,
+            )
+            comparison = compare_with_picks(
+                pending, attribution, {u: {"name": s.name} for u, s in selected.items()}
+            )
+
+            # Change summaries and intent matching. Read-only and sequential. A
+            # failure here is recorded and leaves the rest of the evidence intact.
+            summaries_data: dict[str, Any] | None = None
+            intent_data: dict[str, Any] | None = None
+            summaries_error: str | None = None
+            graph_data: dict[str, Any] | None = None
+            graph_error: dict[str, Any] | None = None
+            run_summaries = intent = plan = None
+            tmp_root = Path(tempfile.mkdtemp(prefix="picker-", dir=PICKER_TMP_DIR))
+            try:
+                run_summaries = await summarize_changes(
+                    ctx, pending, attribution, inventory,
+                    tmpdir=tmp_root, max_objects=PICKER_SUMMARY_MAX_OBJECTS,
+                )
+                summaries_data = run_summaries.to_dict()
+                intent = match_intent(
+                    ticket_text(payload), pending.objects, inventory,
+                    summaries=run_summaries.by_uuid(), foreign_summaries=run_summaries.foreign_by_uuid(),
+                    descriptions=report._descriptions,
+                    config=IntentConfig.from_env(),
+                )
+                intent_data = intent.to_dict()
+                # Phase 4: what v2 would add (required precedents, conditional dependents). Recorded only.
+                try:
+                    plan = await build_v2_plan(
+                        ctx, run_summaries.fetcher, pending=pending, inventory=inventory,
+                        seeds={u: (s.reason or s.origin) for u, s in selected.items() if s.origin != "dependent"},
+                        eligible={c.uuid: c.eligible_reason for c in intent.candidates if c.eligible},
+                        classes={o.uuid: [v.klass for v in o.versions] for o in attribution.objects},
+                        summaries=run_summaries.by_uuid(),
+                        today={u: s.model_dump(exclude_none=True, exclude={"validation"}) for u, s in selected.items()},
+                        rules=GraphRules(
+                            package_types=frozenset(PACKAGE_OBJECT_TYPES), blocklist=frozenset(EXPANSION_TYPE_BLOCKLIST),
+                            normalize_type=normalize_object_type, raw_token=raw_type_token,
+                            max_objects=payload.metadata.max_objects, application_uuid=report.application_uuid),
+                    )
+                    graph_data = plan.to_dict()
+                except PrecedentCapExceeded as exc:
+                    log.warning("[%s] v2 plan: %s", report.run_id, exc)
+                    graph_error = exc.to_dict()
+                except DryRunViolation:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - shadow mode must never fail a run
+                    log.warning("[%s] v2 plan failed: %s", report.run_id, exc)
+                    graph_error = {"code": "v2_plan_failed", "message": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            except DryRunViolation:
+                raise
+            except Exception as exc:  # noqa: BLE001 - shadow mode must never fail a run
+                log.warning("[%s] change summaries failed: %s", report.run_id, exc)
+                summaries_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            finally:
+                shutil.rmtree(tmp_root, ignore_errors=True)
+
+            if strict:                                          # v2 cannot decide without its evidence
+                if graph_error and graph_error["code"] == PrecedentCapExceeded.code:
+                    raise PackageTooLargeError(graph_error["message"], details=graph_error)
+                if summaries_error or graph_error:
+                    raise EvidenceUnavailableError(
+                        "v2 cannot pick without its change evidence: "
+                        + (summaries_error or graph_error["message"]), details=summaries_error or graph_error)
+
+            writes: list[str] = []
+            if not dry_run:
+                configured = EVIDENCE_CONFIG.baseline_for(app_uuid, report.application_name)
+                if configured is not None and ledger.seed_baseline_if_absent(app_uuid, env, configured):
+                    writes.append("app_baseline")
+                mapped = attribution.developers
+                ledger.mark_ready(
+                    payload.ticket_id, app_uuid, ready_at=ended_at,
+                    assignee=meta.assignee or (developers[0] if developers else None),
+                    appian_user=next((d.appian for d in mapped if d.appian), None),
+                    developers=[{"jira": d.jira, "appian": d.appian} for d in mapped],
+                )
+                writes.append("inflight")
+
+            warnings = (
+                pending.warnings + attribution.warnings + pending.draft_warnings
+                + [{"code": "no_version_history", **f} for f in pending.history_fallbacks]
+            )
+            step.status = "warning" if warnings or graph_error else "ok"
+            step.detail = (
+                f"{'v2 evidence' if strict else 'shadow mode (picks unchanged)'}: "
+                f"{len(pending.objects)} pending object(s), "
+                f"attribution mode {attribution.mode}; "
+                f"{len(comparison['picked_not_pending'])} picked but not pending, "
+                f"{len(comparison['pending_not_picked'])} pending but not picked"
+            )
+            if graph_data:
+                step.detail += (
+                    f"; v2 would add {len(graph_data['required_precedents'])} required precedent(s) and "
+                    f"{len(graph_data['conditional_dependents']['included'])} dependent(s), "
+                    f"{len(graph_data['review_items'])} review item(s)")
+            if graph_error:
+                # Shadow mode cannot fail the run, so this is as loud as it can be: a warning with the code.
+                step.detail += f"; V2 PLAN ERROR {graph_error['code']}: {graph_error['message']}"
+            step.data = {
+                "shadow": True,
+                "dry_run": dry_run,
+                "pending": pending.to_dict(),
+                "attribution": attribution.to_dict(),
+                "comparison": comparison,
+                "change_summaries": summaries_data,
+                "intent": intent_data,
+                "v2_plan": graph_data,
+                **({"v2_plan_error": graph_error} if graph_error else {}),
+                **({"change_summaries_error": summaries_error} if summaries_error else {}),
+                "calls": dict(ctx.calls),
+                "ledger_writes": writes,
+            }
+            report.evidence = {
+                "shadow": True,
+                "mode": attribution.mode,
+                "mode_reason": attribution.mode_reason,
+                "baseline": pending.baseline.isoformat() if pending.baseline else None,
+                "changed_set_source": attribution.changed_set_source,
+                "pending": [o.name or o.uuid for o in pending.objects],
+                "picked_not_pending": [o["name"] or o["uuid"] for o in comparison["picked_not_pending"]],
+                "pending_not_picked": [o["name"] or o["uuid"] for o in comparison["pending_not_picked"]],
+                "warnings": [w.get("code") for w in warnings],
+                "summaries": [
+                    {"name": s["name"] or s["uuid"], "type": s["type"], "scope": s["scope"], "is_new": s["is_new"],
+                     "is_breaking": s["is_breaking"], "text": s["summary_text"]}
+                    for s in (summaries_data or {}).get("summaries", [])
+                ],
+                "intent": [
+                    {"name": c["name"] or c["uuid"], "pending": c["pending"], "text_score": c["text_score"],
+                     "strong": c["strong"], "eligible": c["eligible"], "matched": c["matched_terms"]}
+                    for c in (intent_data or {}).get("candidates", [])
+                ],
+                **({"summaries_error": summaries_error} if summaries_error else {}),
+                "v2": (
+                    {
+                        "required_precedents": [r["name"] or r["uuid"] for r in graph_data["required_precedents"]],
+                        "conditional_included": [r["name"] or r["uuid"]
+                                                 for r in graph_data["conditional_dependents"]["included"]],
+                        "conditional_excluded": len(graph_data["conditional_dependents"]["excluded"]),
+                        "review_items": len(graph_data["review_items"]),
+                        "not_packageable": len(graph_data["required_but_not_packageable"]),
+                        "conflict_candidates": len(graph_data["conflict_candidates"]),
+                        "v2_only": [r["name"] or r["uuid"] for r in graph_data["comparison"]["v2_only"]],
+                        "today_only": [r["name"] or r["uuid"] for r in graph_data["comparison"]["today_only"]],
+                    } if graph_data else None
+                ),
+                **({"v2_error": graph_error["code"]} if graph_error else {}),
+            }
+            bundle = EvidenceBundle(
+                pending=pending, attribution=attribution, run_summaries=run_summaries, intent=intent, plan=plan,
+                claims=claims, others=others, ledger=ledger, ended_at=ended_at, env=env)
+        except (DryRunViolation, WorkflowError):
+            raise  # a guard trip is a bug, never "evidence unavailable"; v2 errors carry their own code
+        except Exception as exc:  # noqa: BLE001 - shadow mode must never fail a run
+            if strict:
+                raise EvidenceUnavailableError(f"v2 cannot pick without its change evidence: {exc}") from exc
+            log.warning("[%s] evidence shadow failed: %s", report.run_id, exc)
+            step.status = "warning"
+            step.detail = f"evidence unavailable (shadow mode, picks unaffected): {exc}"
+            step.data = {"shadow": True, "error": str(exc)[:500], "error_type": type(exc).__name__}
+            bundle = None
+        step.finished_at = _now()
+        log.info("[%s] Evidence (shadow): %s", report.run_id, step.detail)
+        return bundle
+
+    # -- v2 (dry run only in Phase 5a): conflicts and tiers ------------------ #
+    def _step_decide_tiers(
+        self,
+        payload: JiraWebhookPayload,
+        selected: dict[str, SelectedObject],
+        inventory: dict[str, dict[str, Any]],
+        report: RunReport,
+        bundle: "EvidenceBundle | None",
+    ) -> None:
+        """Turn the evidence into a proposal: auto, review, excluded and conflicts, each with its reasons.
+
+        In v2 mode the picks are the `auto` objects; everything else is in `report.proposal`. Nothing is
+        written and no Appian call is made here.
+        """
+        step = self._step(report, "decide_tiers")
+        if bundle is None:
+            raise EvidenceUnavailableError("v2 cannot decide tiers without its change evidence")
+        pending = bundle.pending
+        deleted = [
+            {"uuid": u, "name": None, "type": None, "shipped_token": row.version_token}
+            for u, row in bundle.ledger.shipped_for(report.application_uuid or "", bundle.env).items()
+            if u not in inventory
+        ]
+        proposal = build_proposal(
+            pending=pending, attribution=bundle.attribution, inventory=inventory,
+            summaries=bundle.run_summaries.by_uuid(), foreign_summaries=bundle.run_summaries.foreign_by_uuid(),
+            summary_skipped={s["uuid"]: s["reason"] for s in bundle.run_summaries.skipped},
+            intent=bundle.intent, plan=bundle.plan,
+            today={u: s.model_dump(exclude_none=True, exclude={"validation"}) for u, s in selected.items()},
+            others=bundle.others, claims=bundle.claims, cfg=TIER_CONFIG, deleted=deleted,
+            draft_warnings=pending.draft_warnings, ended_at=bundle.ended_at,
+            buffer=EVIDENCE_CONFIG.window_buffer,
+        )
+        data = proposal.to_dict()
+        report.proposal = data
+        report.selected = [
+            SelectedObject(
+                uuid=e["uuid"], name=e["name"], type=e["type"], origin=e["origin"], reason=e["reason"],
+                depth=0 if e["origin"] != "dependent" else 1, confidence=e["confidence"], tier=e["tier"],
+                signals=e["signals"], change_summary=e["change_summary"])
+            for e in proposal.auto
+        ]
+        report.seeds = [e["name"] or e["uuid"] for e in proposal.auto + proposal.review
+                        if any(s["source"] == "seed" for s in e["signals"])]
+        counts = data["counts"]
+        step.status = "warning" if counts["review"] or counts["conflicts"] or proposal.warnings else "ok"
+        step.detail = (
+            f"v2 proposal ({proposal.mode}): {counts['auto']} auto, {counts['review']} review, "
+            f"{counts['excluded']} excluded, {counts['conflicts']} conflict(s); dry run, nothing packaged"
+        )
+        step.data = data
+        step.finished_at = _now()
+        log.info("[%s] Tiers: %s", report.run_id, step.detail)
+
+    # -- v2 real runs (Phase 5b): review gate, claims, review decisions ------ #
+    def _review_gate(
+        self, report: RunReport, payload: JiraWebhookPayload, inventory: dict[str, dict[str, Any]],
+        bundle: "EvidenceBundle",
+    ) -> bool:
+        """True when the run stops for a person (`needs_review`); False when it can go straight through.
+
+        Straight through only when the proposal has no review items and no conflicts. Excluded objects
+        never block: they are not going in.
+        """
+        step = self._step(report, "review_gate")
+        proposal = report.proposal or {}
+        n_review, n_conflicts = len(proposal.get("review", [])), len(_blocking_conflicts(proposal))
+        if not n_review and not n_conflicts:
+            step.status = "ok"
+            step.detail = "nothing needs review; the auto objects go straight through"
+            step.finished_at = _now()
+            return False
+        step.status = "warning"
+        step.detail = (
+            f"{n_review} review item(s) and {n_conflicts} conflict(s) need a person; nothing was validated, packaged "
+            f"or claimed. POST /runs/{report.run_id}/review to continue"
+        )
+        step.data = {"review": n_review, "conflicts": n_conflicts}
+        step.finished_at = _now()
+        report._resume = {"payload": payload, "inventory": inventory, "bundle": bundle}
+        report.state = "needs_review"
+        report.http_status = status.HTTP_200_OK
+        report.finished_at = _now()
+        persist_run(report)                       # a waiting run must survive a restart
+        log.info("[%s] %s", report.run_id, step.detail)
+        return True
+
+    def _claim_rows(
+        self, report: RunReport, bundle: "EvidenceBundle", selected: dict[str, SelectedObject],
+        decisions: dict[str, str],
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        """One claim per pending version of each object in the package that is this ticket's.
+
+        `bundle` decision: ALL pending versions, since the package ships the object whole; the other
+        tickets and users it carries are recorded on each row. `override` and every other object: only
+        this ticket's versions. An object with no unshipped changes claims nothing.
+        """
+        pend = bundle.pending.by_uuid()
+        attributed = bundle.attribution.by_uuid()
+        conflicts = (report.proposal or {}).get("conflicts", [])
+        rows: list[dict[str, Any]] = []
+        shared: set[str] = set()
+        for uuid, sel in selected.items():
+            po = pend.get(uuid)
+            if po is None:
+                continue
+            av = attributed.get(uuid)
+            carries: list[str] = []
+            if decisions.get(uuid) == "bundle":
+                tokens = [v.token for v in po.pending]
+                shared.add(uuid)
+                for c in conflicts:
+                    if c["object"]["uuid"] == uuid:
+                        carries += list(c.get("other_tickets") or []) + list(c.get("claimed_by") or [])
+                        carries += [f"user:{v['saved_by']}" for v in c.get("versions", [])
+                                    if v.get("class") != "mine" and v.get("saved_by")]
+                carries = list(dict.fromkeys(carries))
+            else:
+                tokens = [v.token for v in (av.versions if av else []) if v.klass == "mine"]
+            tokens = list(dict.fromkeys(t for t in tokens if t is not None))
+            if not tokens and po.never_published:
+                tokens = [None]                              # a draft-only process model has no token to claim
+            rows += [{"object_uuid": uuid, "token": t, "name": sel.name, "type": sel.type, "carries": carries}
+                     for t in tokens]
+        return rows, shared
+
+    async def _v2_ship(
+        self, payload: JiraWebhookPayload, report: RunReport, bundle: "EvidenceBundle",
+        inventory: dict[str, dict[str, Any]], *, decisions: dict[str, str] | None = None,
+    ) -> None:
+        """Validate, create the package, then (only after it fully succeeded) claim what went in."""
+        decisions = decisions or {}
+        selected = {s.uuid: s for s in report.selected}
+        if not selected:
+            raise ObjectsNotFoundError(
+                "v2 found no object to package: nothing is pending and this ticket's, and no object was approved. "
+                "See the proposal for what was excluded and why.",
+                details={"proposal": report.proposal and report.proposal.get("counts")})
+        await self._step_validate(payload, selected, report)
+        rows, shared = self._claim_rows(report, bundle, selected, decisions)
+        app_uuid = report.application_uuid or ""
+        # Another ticket may have claimed one of these since the evidence was read (a person took time to
+        # review): refuse before anything is created in Appian.
+        ledger = get_ledger(readonly=False)
+        clashes = ledger.claim_conflicts(
+            app_uuid, report.ticket_id, [(r["object_uuid"], r["token"]) for r in rows if r["object_uuid"] not in shared])
+        if clashes:
+            raise TicketClaimConflictError(
+                "another ticket claimed " + "; ".join(
+                    f"{c['object_name'] or c['object_uuid']} (by {c['ticket_id']})" for c in clashes)
+                + " while this run was waiting; nothing was packaged or claimed", details=clashes)
+        await self._step_package(payload, selected, report)
+        self._step_write_claims(report, rows, shared)
+        await self._step_check_target_env(payload, report)
+
+    def _step_write_claims(self, report: RunReport, rows: list[dict[str, Any]], shared: set[str]) -> None:
+        """Claim in ONE transaction, after createPackage AND addPackageObjects both succeeded."""
+        step = self._step(report, "write_claims")
+        if not rows:
+            step.status = "skipped"
+            step.detail = "nothing to claim: no object in the package has unshipped changes of this ticket's"
+            step.finished_at = _now()
+            return
+        try:
+            written = get_ledger(readonly=False).write_claims(
+                report.application_uuid or "", report.ticket_id, report.run_id, rows, claimed_at=_utcnow(),
+                shared=frozenset(shared))
+        except ClaimConflictError as exc:
+            raise TicketClaimConflictError(
+                f"{exc}; the package {report.package_name!r} exists but nothing was claimed", details=exc.conflicts) from exc
+        names = sorted({r["name"] or r["object_uuid"] for r in rows})
+        step.status = "ok"
+        step.detail = f"claimed {written} version(s) of {len(names)} object(s) for {report.ticket_id}"
+        step.data = {"claims": [{k: r[k] for k in ("object_uuid", "token", "name", "type", "carries")} for r in rows]}
+        step.finished_at = _now()
+        report.claims = {"ticket_id": report.ticket_id, "written": written, "objects": names}
+        log.info("[%s] %s", report.run_id, step.detail)
+
+    async def _free_package_name(self, app_uuid: str, name: str) -> str:
+        """`name`, or `name r2`, `name r3`... the first not already used by a package in this application."""
+        taken: set[str] = set()
+        offset = 0
+        for _ in range(20):
+            try:
+                page = await self._dev("listPackages", {"appUuid": app_uuid, "limit": 100, "offset": offset})
+            except (McpUnavailableError, McpTimeoutError, DryRunViolation):
+                raise
+            except Exception:  # noqa: BLE001 - a name check is best effort; the duplicate retry in createPackage guards it
+                break
+            rows = self._rows(page, "items")
+            taken |= {str(r.get("name") or "").casefold() for r in rows}
+            offset += len(rows)
+            total = page.get("total") if isinstance(page, dict) else None
+            if not rows or (isinstance(total, int) and offset >= total):
+                break
+        candidate, n = name, 1
+        while candidate.casefold() in taken:
+            n += 1
+            candidate = f"{name} r{n}"
+        return candidate
+
+    def plan_review(self, report: RunReport, body: "ReviewRequest") -> "ReviewPlan":
+        """Check a reviewer's decisions against the proposal, and work out the final set. Raises ReviewRejectedError."""
+        ctx = report._resume or {}
+        proposal = report.proposal or {}
+        inventory: dict[str, dict[str, Any]] = ctx.get("inventory", {})
+        bundle = ctx["bundle"]
+        entries: dict[str, dict[str, Any]] = {}
+        for tier in ("auto", "review", "excluded"):
+            for e in proposal.get(tier, []):
+                if e.get("uuid"):
+                    entries.setdefault(e["uuid"], e)
+        include = list(dict.fromkeys(body.include))
+        exclude = list(dict.fromkeys(body.exclude))
+        decisions = dict(body.conflict_decisions)
+        conflict_objects = {c["object"]["uuid"]: c["object"].get("name") for c in _blocking_conflicts(proposal)}
+        problems: list[str] = []
+        unknown = [u for u in include if u not in inventory]
+        if unknown:
+            problems.append(f"include: not in this application's inventory (an object is never invented): {unknown}")
+        not_candidates = [u for u in exclude if u not in entries]
+        if not_candidates:
+            problems.append(f"exclude: not a candidate of this proposal: {not_candidates}")
+        both = sorted(set(include) & set(exclude))
+        if both:
+            problems.append(f"include and exclude name the same object: {both}")
+        stray = [u for u in decisions if u not in conflict_objects]
+        if stray:
+            problems.append(f"conflict_decisions: these objects have no conflict: {stray}")
+        missing = [f"{conflict_objects[u] or u} ({u})" for u in conflict_objects if u not in exclude and u not in decisions]
+        if missing:
+            problems.append("every conflict needs a decision (bundle, hold or override), or its object excluded; "
+                            f"missing: {missing}")
+        if problems:
+            raise ReviewRejectedError("; ".join(problems), details={"problems": problems})
+
+        pending_uuids = set(bundle.pending.by_uuid())
+        plan = ReviewPlan(reviewer=body.reviewer, decisions={u: d for u, d in decisions.items() if u not in exclude})
+        selected: dict[str, SelectedObject] = {}
+        for e in proposal.get("auto", []):
+            if e["uuid"] in exclude:
+                continue
+            selected[e["uuid"]] = SelectedObject(
+                uuid=e["uuid"], name=e["name"], type=e["type"], origin=e["origin"], reason=e["reason"],
+                depth=0 if e["origin"] != "dependent" else 1, confidence=e["confidence"], tier="auto",
+                signals=e["signals"], change_summary=e["change_summary"])
+
+        def approve(uuid: str, why: str, *, tag: str) -> SelectedObject:
+            meta = inventory[uuid]
+            base = entries.get(uuid) or {}
+            reason = why + ("" if uuid in pending_uuids else "; it has no unshipped changes")
+            return SelectedObject(
+                uuid=uuid, name=meta.get("name"), type=meta.get("type"), origin="seed", reason=reason, depth=0,
+                confidence="high", tier="approved",
+                signals=list(base.get("signals") or []) + [{"source": "approved_by", "value": f"{body.reviewer} ({tag})",
+                                                            "weight": 1.0}],
+                change_summary=base.get("change_summary"))
+
+        for u in include:
+            selected[u] = approve(u, f"approved by {body.reviewer}", tag="include")
+            plan.included.append(u)
+        for u, decision in plan.decisions.items():
+            if decision == "hold":
+                plan.hold.append(u)
+            elif u in inventory:
+                selected[u] = approve(u, f"approved by {body.reviewer} ({decision})", tag=decision)
+                if decision == "override":
+                    plan.overrides.append(u)
+        for u in exclude:
+            plan.excluded.append({"uuid": u, "name": entries[u].get("name"), "reason": f"excluded by {body.reviewer}"})
+        plan.selected = selected
+        return plan
+
+    def _review_record(self, report: RunReport, body: "ReviewRequest", plan: "ReviewPlan") -> None:
+        report.review = {
+            "reviewer": body.reviewer, "at": _now(), "include": plan.included, "exclude": plan.excluded,
+            "conflict_decisions": plan.decisions, "held": plan.hold, "overrides": plan.overrides,
+        }
+
+    def hold(self, report: RunReport, body: "ReviewRequest", plan: "ReviewPlan") -> None:
+        """A `hold` decision ends the run: nothing is validated, packaged or claimed, and the ticket stays unclaimed."""
+        step = self._step(report, "review")
+        self._review_record(report, body, plan)
+        step.status = "warning"
+        step.detail = (f"held by {body.reviewer}: {len(plan.hold)} conflicting object(s) held; nothing was claimed "
+                       "or packaged and the ticket is unclaimed")
+        step.data = report.review
+        step.finished_at = _now()
+        report.state = "held"
+        report.http_status = status.HTTP_200_OK
+        report.finished_at = _now()
+        report._resume = None
+        persist_run(report)                       # only the report is kept now; the saved context is dropped
+        log.info("[%s] %s", report.run_id, step.detail)
+
+    async def resume(self, report: RunReport, body: "ReviewRequest", plan: "ReviewPlan") -> RunReport:
+        """Continue a reviewed run: validate, create the package, claim."""
+        ctx = report._resume or {}
+        payload: JiraWebhookPayload = ctx["payload"]
+        report.state = "running"
+        report.error = report.error_code = report.http_status = None
+        report.finished_at = None
+        token = _DRY_RUN.set(False)
+        try:
+            step = self._step(report, "review")
+            self._review_record(report, body, plan)
+            report.selected = list(plan.selected.values())
+            report.seeds = [s.name or s.uuid for s in report.selected if s.origin == "seed"]
+            step.status = "warning" if plan.overrides else "ok"
+            step.detail = (f"reviewed by {body.reviewer}: {len(plan.included)} included, {len(plan.excluded)} excluded, "
+                           f"{len(plan.decisions)} conflict decision(s)"
+                           + (f"; OVERRIDE on {len(plan.overrides)} object(s): other people's saves ship too" if plan.overrides else ""))
+            step.data = report.review
+            step.finished_at = _now()
+            for u in plan.overrides:
+                log.warning("[%s] override: %s ships with saves that are not this ticket's; only this ticket's "
+                            "versions are claimed", report.run_id, u)
+            async with app_lock(report.application_uuid or ""):
+                await self._v2_ship(payload, report, ctx["bundle"], ctx["inventory"], decisions=plan.decisions)
+        except BaseException as exc:  # noqa: BLE001 - recorded on the run report
+            report.state = "failed"
+            report.error = str(exc)
+            report.error_code = error_code_for(exc)
+            report.http_status = http_status_for(exc)
+            report.finished_at = _now()
+            if report.steps and report.steps[-1].status == "running":
+                report.steps[-1].status = "failed"
+                report.steps[-1].detail = str(exc)
+                report.steps[-1].finished_at = _now()
+            log.error("[%s] %s failed after review: %s", report.run_id, report.ticket_id, exc)
+            report._resume = None
+            persist_run(report)
+            raise
+        finally:
+            _DRY_RUN.reset(token)
+        report.state = "succeeded"
+        report.http_status = status.HTTP_200_OK
+        report.finished_at = _now()
+        report._resume = None
+        persist_run(report)
+        log.info("[%s] %s packaged as %s after review", report.run_id, report.ticket_id, report.package_uuid)
+        return report
 
     # -- Step 3 (inference path): work out the objects from the prose ------- #
     def _step_infer_objects(
@@ -1096,6 +2184,8 @@ class PackagingWorkflow:
             # application, and neither belongs in this package. Checking it here
             # also avoids five speculative "get" probes per bad UUID.
             known = inventory.get(ref.uuid)
+            if known is None and ref.uuid.startswith("{"):
+                return await self._unresolved_data_type(ref)
             if known is None:
                 probed_type, probed_name = await self._probe_type(ref.uuid)
                 if probed_type is None:
@@ -1122,13 +2212,18 @@ class PackagingWorkflow:
 
         # Resolve by display name. Prefer the application's own inventory, so a
         # name that exists in several apps still resolves to the right object.
+        # CDTs match by name only when the ticket pins type DATA_TYPE.
         wanted_type = normalize_object_type(ref.type)
         target = (ref.name or "").strip().casefold()
         local = [
             (uuid, meta)
             for uuid, meta in inventory.items()
             if (meta.get("name") or "").strip().casefold() == target
-            and (wanted_type is None or meta.get("type") == wanted_type)
+            and (
+                meta.get("type") == wanted_type
+                if wanted_type
+                else meta.get("type") not in NAME_MATCH_EXCLUDED_TYPES
+            )
         ]
         if len(local) == 1:
             uuid, meta = local[0]
@@ -1146,7 +2241,8 @@ class PackagingWorkflow:
         args: dict[str, Any] = {"query": ref.name, "limit": 50}
         if wanted_type:
             args["types"] = [wanted_type]
-        listing = await self._dev("listObjects", args)
+        # A plain-text answer is an error, not "no objects named that".
+        listing = require_dict(await self._dev("listObjects", args), tool="listObjects", server=DEV_MCP)
         rows = self._rows(listing, "items")
         exact = [r for r in rows if str(r.get("name", "")).strip().casefold() == target]
         if wanted_type:
@@ -1172,6 +2268,37 @@ class PackagingWorkflow:
             uuid=str(match["uuid"]), name=str(match.get("name")), type=obj_type,
             origin="seed", reason="named in ticket", depth=0,
         )
+
+    async def _unresolved_data_type(self, ref: ObjectRef) -> UnresolvedSeed:
+        """Explain a `{namespace}Name` seed that is not in the inventory.
+
+        The UUID getters in TYPE_PROBES cannot see data types, so ask the CDT
+        getter instead.
+        """
+        type_ref = ref.uuid or ""
+        if type_ref.endswith("?list"):
+            return UnresolvedSeed(
+                requested=ref.label,
+                error="this is the list form of a data type; name the data type itself (without ?list)",
+            )
+        try:
+            data = require_dict(
+                await self._dev("getCustomDataType", {"typeReference": type_ref}),
+                tool="getCustomDataType", server=DEV_MCP,
+            )
+        except (McpUnavailableError, McpTimeoutError):
+            raise
+        except McpUnexpectedResponseError as exc:
+            # Not proof the type is absent: say the check could not be made.
+            return UnresolvedSeed(requested=ref.label, error=f"could not check this data type in Appian: {exc}")
+        except (McpToolError, McpError):
+            data = None
+        if isinstance(data, dict) and data.get("typeReference"):
+            return UnresolvedSeed(
+                requested=ref.label,
+                error="data type exists but is not part of the target application, so it cannot be packaged with it",
+            )
+        return UnresolvedSeed(requested=ref.label, error="no such data type in Appian")
 
     async def _probe_type(self, obj_uuid: str) -> tuple[str | None, str | None]:
         """Try the cheap type-specific getters until one recognizes the UUID.
@@ -1219,16 +2346,25 @@ class PackagingWorkflow:
         frontier = list(selected.values())
         added: list[SelectedObject] = []
         capped = False
+        # Lookups that failed, including plain-text answers. Recorded so a missed
+        # dependent is visible on the run instead of looking like "no dependents".
+        lookup_failures: list[dict[str, str]] = []
 
         for depth in range(1, meta.expansion_depth + 1):
             next_frontier: list[SelectedObject] = []
             for parent in frontier:
                 try:
-                    result = await self._dev("getObjectDependents", {"object": parent.uuid})
+                    result = require_dict(
+                        await self._dev("getObjectDependents", {"object": parent.uuid}),
+                        tool="getObjectDependents", server=DEV_MCP,
+                    )
                 except (McpUnavailableError, McpTimeoutError):
                     raise
                 except (McpToolError, McpError) as exc:
                     log.warning("[%s] dependents lookup failed for %s: %s", report.run_id, parent.uuid, exc)
+                    lookup_failures.append(
+                        {"uuid": parent.uuid, "name": parent.name or "", "error": str(exc)[:300]}
+                    )
                     continue
 
                 for row in self._rows(result, "dependents"):
@@ -1265,13 +2401,21 @@ class PackagingWorkflow:
             frontier = next_frontier
 
         report.selected = list(selected.values())
-        step.status = "warning" if capped else "ok"
+        step.status = "warning" if capped or lookup_failures else "ok"
         step.detail = (
             f"added {len(added)} dependent(s): "
             + (", ".join(f"{a.name or a.uuid} ({a.type})" for a in added) or "none")
             + (f"; stopped at max_objects={meta.max_objects}" if capped else "")
+            + (
+                f"; dependents lookup failed for {len(lookup_failures)} object(s) "
+                f"({', '.join(f['name'] or f['uuid'] for f in lookup_failures)}), so their dependents may be missing"
+                if lookup_failures else ""
+            )
         )
+        # `data` is always the list of added dependents, whatever happened.
+        # Lookups that failed are reported separately, in `issues`.
         step.data = [a.model_dump(exclude_none=True) for a in added]
+        step.issues = lookup_failures or None
         step.finished_at = _now()
         log.info("[%s] Step 4: %s", report.run_id, step.detail)
         return selected
@@ -1292,7 +2436,12 @@ class PackagingWorkflow:
             except (McpToolError, McpError) as exc:
                 item.validation = {"skipped": True, "reason": str(exc)}
                 continue
-            item.validation = result if isinstance(result, dict) else {"result": result}
+            if not isinstance(result, dict):
+                # A plain-text answer is an error message, not a clean result:
+                # record the object as not validated, exactly like a failed call.
+                item.validation = {"skipped": True, "reason": f"validateDesignObject returned text: {str(result)[:300]}"}
+                continue
+            item.validation = result
             if item.validation.get("hasErrors"):
                 broken.append(item)
             elif item.validation.get("hasWarnings"):
@@ -1320,6 +2469,31 @@ class PackagingWorkflow:
         log.info("[%s] Step 5: %s", report.run_id, step.detail)
 
     # -- Step 6: build the package ------------------------------------------ #
+    @staticmethod
+    def _package_name(payload: JiraWebhookPayload) -> str:
+        return PACKAGE_NAME_TEMPLATE.format(
+            ticket_id=payload.ticket_id,
+            summary=payload.summary or "",
+            target_env=payload.metadata.target_env,
+            date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        ).strip()
+
+    def _step_package_dry_run(
+        self, payload: JiraWebhookPayload, selected: dict[str, SelectedObject], report: RunReport
+    ) -> None:
+        """Record the package a real run would create, without creating it."""
+        step = self._step(report, "create_package")
+        objects = [{"uuid": o.uuid, "type": o.type} for o in selected.values() if o.uuid and o.type]
+        package_name = self._package_name(payload)
+        step.status = "skipped"
+        step.detail = (
+            f"dry run: package {package_name!r} was not created; "
+            f"it would hold {len(objects)} object(s)"
+        )
+        step.data = {"dry_run": True, "package_name": package_name, "objects": objects}
+        step.finished_at = _now()
+        log.info("[%s] Step 6: %s", report.run_id, step.detail)
+
     async def _step_package(
         self, payload: JiraWebhookPayload, selected: dict[str, SelectedObject], report: RunReport
     ) -> None:
@@ -1327,23 +2501,34 @@ class PackagingWorkflow:
         if not report.application_uuid:
             raise ConfigurationError("application was not resolved")
 
-        package_name = PACKAGE_NAME_TEMPLATE.format(
-            ticket_id=payload.ticket_id,
-            summary=payload.summary or "",
-            target_env=payload.metadata.target_env,
-            date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        ).strip()
+        package_name = self._package_name(payload)
+        base_name = package_name
+        v2 = picker_mode() == "v2"
+        if v2:
+            # A rework (the same ticket again) finds its name taken: use " r2", " r3"... and leave older packages alone.
+            package_name = await self._free_package_name(report.application_uuid, package_name)
         description = "; ".join(payload.metadata.comments) or f"Created automatically for {payload.ticket_id}."
 
-        created = await self._dev(
-            "createPackage",
-            {
-                "name": package_name,
-                "appUuid": report.application_uuid,
-                "description": description[:1000],
-                "ticketLink": f"https://jira.example.com/browse/{payload.ticket_id}",
-            },
-        )
+        attempt = 0
+        while True:
+            try:
+                created = await self._dev(
+                    "createPackage",
+                    {
+                        "name": package_name,
+                        "appUuid": report.application_uuid,
+                        "description": description[:1000],
+                        "ticketLink": f"https://jira.example.com/browse/{payload.ticket_id}",
+                    },
+                )
+                break
+            except McpToolError as exc:
+                # Legacy runs fail on a taken name as they always did. v2 retries with the next free suffix.
+                attempt += 1
+                if not v2 or attempt >= 5 or not re.search(r"already|exists|duplicate|in use", str(exc), re.I):
+                    raise
+                suffix = re.search(r" r(\d+)$", package_name)
+                package_name = f"{base_name} r{(int(suffix.group(1)) if suffix else 1) + 1}"
         if not isinstance(created, dict) or not created.get("uuid"):
             raise PackagingError("createPackage returned no package UUID", details=created)
 
@@ -1354,8 +2539,15 @@ class PackagingWorkflow:
         objects = [{"uuid": o.uuid, "type": o.type} for o in selected.values() if o.uuid and o.type]
         added = await self._dev("addPackageObjects", {"uuid": package_uuid, "objects": objects})
 
+        # A plain-text answer is an error: never assume the objects were attached.
+        if not isinstance(added, dict):
+            raise PackagingError(
+                f"package {package_uuid} created but addPackageObjects did not confirm the objects: "
+                f"{str(added)[:300]}",
+                details={"package_uuid": package_uuid, "response": str(added)[:1000]},
+            )
         # addPackageObjects reports partial success in the body, not the status.
-        if isinstance(added, dict) and (not added.get("success", True) or added.get("failed")):
+        if not added.get("success", True) or added.get("failed"):
             raise PackagingError(
                 f"package {package_uuid} created but {added.get('failed')} object(s) failed to attach",
                 details=added,
@@ -1377,14 +2569,22 @@ class PackagingWorkflow:
         step = self._step(report, "check_target_env")
         target = payload.metadata.target_env
         try:
-            envs = await self.hub.call(DEPLOY_MCP, "list_environments", {})
+            envs = await self._call(DEPLOY_MCP, "list_environments", {})
+        except DryRunViolation:
+            raise  # a guard trip is a bug, never an "unavailable" deployment MCP
         except (McpError, WorkflowError) as exc:
             step.status = "skipped"
             step.detail = f"deployment MCP unavailable: {exc}"
             step.finished_at = _now()
             return
 
-        names = normalize_env_names(envs)
+        try:
+            names = require_environment_names(envs)
+        except McpError as exc:
+            step.status = "skipped"
+            step.detail = f"deployment MCP gave an unusable environment list: {exc}"
+            step.finished_at = _now()
+            return
         known = any(n.casefold() == target.casefold() for n in names)
         step.status = "ok" if known else "warning"
         step.detail = (
@@ -1430,6 +2630,67 @@ def _deploy_terminal_result(poll_result: Any) -> dict[str, Any]:
             return inner
         return poll_result
     return {}
+
+
+# Terminal statuses an export or deployment poll may report. Anything else is
+# not understood, and is treated as an error (see PollResponseError).
+DEPLOYMENT_POLL_STATUSES = frozenset({
+    "COMPLETED",
+    "COMPLETED_WITH_ERRORS",
+    "COMPLETED_WITH_IMPORT_ERRORS",
+    "COMPLETED_WITH_PUBLISH_ERRORS",
+    "COMPLETED_WITH_EXPORT_ERRORS",
+    "FAILED",
+    "REJECTED",
+    "PENDING_REVIEW",
+})
+# An inspection poll ends COMPLETED, or FAILED when the inspection itself broke.
+INSPECTION_POLL_STATUSES = frozenset({"COMPLETED", "FAILED"})
+
+
+def recognised_poll_record(
+    poll: Any,
+    *,
+    tool: str,
+    subject: str,
+    statuses: frozenset[str],
+    allow_error_object: bool = False,
+) -> dict[str, Any]:
+    """The inner record of a poll answer, or PollResponseError.
+
+    Callers check `timed_out` first (a timeout is a clean failure with its own
+    message). This accepts only a JSON object whose record carries a status in
+    `statuses`. With `allow_error_object`, an object that is an explicit error
+    (`{"error": true, "message": ...}`) is returned as-is for the caller to
+    interpret: inspection treats it as "the inspection could not be completed".
+    """
+    if not isinstance(poll, dict):
+        kind = "text" if isinstance(poll, str) else type(poll).__name__
+        raise PollResponseError(
+            f"{tool} for {subject} returned {kind} instead of a status object: {str(poll)[:300]}",
+            details={"response": str(poll)[:1000]},
+        )
+    if poll.get("completed") is False:
+        raise PollResponseError(
+            f"{tool} for {subject} returned without completing and without timing out",
+            details=poll,
+        )
+    inner = poll.get("result") if isinstance(poll.get("result"), dict) else poll
+    if inner.get("error"):
+        if allow_error_object:
+            return inner
+        raise PollResponseError(
+            f"{tool} for {subject} reported an error: {str(inner.get('message', inner))[:300]}",
+            details=inner,
+        )
+    status_text = str(inner.get("status") or "").strip().upper()
+    if not status_text:
+        raise PollResponseError(f"{tool} for {subject} returned no status", details=poll)
+    if status_text not in statuses:
+        raise PollResponseError(
+            f"{tool} for {subject} returned an unrecognised status {status_text!r}", details=poll
+        )
+    return inner
 
 
 def _is_error_status(status_text: str) -> bool:
@@ -1602,29 +2863,18 @@ class DeploymentWorkflow:
         return await self.hub.call(DEV_MCP, tool, args or {})
 
     async def _load_inventory(self, app_uuid: str) -> dict[str, dict[str, Any]]:
-        """uuid -> {name, type} for every packageable object in the app.
+        """identifier -> {name, type} for every packageable object in the app.
 
-        Mirrors PackagingWorkflow._load_inventory; used by the auto-fix loop to
-        decide which missing references map to real source objects (3-b).
+        Same loader as PackagingWorkflow (truncated types paged, CDTs keyed by
+        `typeReference`); used by the auto-fix loop to decide which missing
+        references map to real source objects (3-b). An incomplete inventory is
+        logged rather than raised: a reference that cannot be mapped is already
+        surfaced verbatim and leaves the deploy at needs_attention, which is the
+        safe outcome.
         """
-        listing = await self._dev(
-            "listApplicationObjects",
-            {"appUuid": app_uuid, "objectTypes": list(APP_INVENTORY_KEYS)},
-        )
-        inventory: dict[str, dict[str, Any]] = {}
-        if not isinstance(listing, dict):
-            return inventory
-        for key, obj_type in APP_INVENTORY_KEYS.items():
-            bucket = listing.get(key)
-            if not isinstance(bucket, dict):
-                continue
-            for item in bucket.get("items") or []:
-                if not isinstance(item, dict) or not item.get("uuid"):
-                    continue
-                inventory[str(item["uuid"])] = {
-                    "name": _localized(item.get("name")),
-                    "type": obj_type,
-                }
+        inventory, issues = await load_app_inventory(self._dev, app_uuid)
+        if issues:
+            log.warning("inventory of %s is incomplete for auto-fix: %s", app_uuid, issues)
         return inventory
 
     def _step(self, report: RunReport, name: str) -> StepReport:
@@ -1654,9 +2904,114 @@ class DeploymentWorkflow:
                 f"{DEPLOY_POLL_TIMEOUT}s on {environment}",
                 details=_deploy_terminal_result(poll),
             )
-        return _deploy_terminal_result(poll)
+        # Plain text, no status or an unknown one is an error, never a success.
+        return recognised_poll_record(
+            poll, tool="poll_deployment_status", subject=f"deployment {deployment_uuid}",
+            statuses=DEPLOYMENT_POLL_STATUSES,
+        )
 
-    async def run(self, report: RunReport, target_env: str, *, inspect_first: bool = True) -> RunReport:
+    # -- drift check and shipped records (Phase 5b) -------------------------- #
+    async def _read_package(self, report: RunReport) -> dict[str, Any]:
+        """The newest non-draft version token of every object in the package, read from the source."""
+        objects = await package_objects(self._dev, report.package_uuid or "", normalize_object_type)
+        return await read_tokens(EvidenceContext(self._dev), objects)
+
+    async def _step_drift_check(self, report: RunReport, accept: set[str]) -> dict[str, Any]:
+        """Before the export: has anything in the package been saved since this ticket claimed it?
+
+        A ticket with claims (a v2 run) is checked strictly: a newer version, or one that cannot be
+        read, stops the deploy as `needs_attention` unless that object is named in `accept_drift`.
+        A run with no claims (a legacy run) has nothing to compare with, so this only takes the read
+        that the shipped record is written from, and a failure of it is a warning.
+        """
+        step = self._step(report, "drift_check")
+        app_uuid = report.application_uuid or ""
+        claims = get_ledger(readonly=True).claims_of_ticket(app_uuid, report.ticket_id) if app_uuid else []
+        claimed: dict[str, list[str | None]] = {}
+        for c in claims:
+            claimed.setdefault(c.object_uuid, []).append(c.token)
+        strict = bool(claimed)
+        try:
+            pre = await self._read_package(report)
+        except (McpUnavailableError, McpTimeoutError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must not fail a legacy deploy
+            step.status = "warning"
+            step.finished_at = _now()
+            if strict:
+                step.detail = f"the package could not be read to check for drift ({exc}); the deploy is withheld"
+                return {"pre": None, "blocked": True, "message": step.detail, "code": "drift_unverifiable"}
+            step.detail = f"the package could not be read ({exc}); no shipped record will be written for this deploy"
+            return {"pre": None, "blocked": False}
+        drift = find_drift(claimed, pre) if strict else []
+        blocking = [d for d in drift if d["uuid"] not in accept]
+        step.data = {"objects": len(pre), "claimed_objects": len(claimed),
+                     "drift": [dict(d, accepted=d["uuid"] in accept) for d in drift]}
+        step.finished_at = _now()
+        if blocking:
+            step.status = "warning"
+            listing = "; ".join(f"{d['name'] or d['uuid']}: {d['reason']}" for d in blocking)
+            step.detail = (f"{len(blocking)} object(s) changed since packaging, so the deploy is withheld: {listing}. "
+                           "Review them, or POST the deploy again with accept_drift listing their uuids")
+            return {"pre": pre, "blocked": True, "message": step.detail, "code": "drift_detected"}
+        step.status = "warning" if drift else "ok"
+        step.detail = (f"{len(drift)} object(s) changed since packaging; accepted" if drift
+                       else f"checked {len(pre)} object(s): nothing in the package changed since it was claimed"
+                       if strict else f"read {len(pre)} object(s); this run has no claims to compare with")
+        return {"pre": pre, "blocked": False}
+
+    async def _step_post_read(self, report: RunReport, pre: dict[str, Any] | None) -> dict[str, Any] | None:
+        """After the export: the same read again. An identical token proves the export held the pre-export version."""
+        if pre is None:
+            return None
+        step = self._step(report, "post_export_read")
+        try:
+            post = await self._read_package(report)
+        except (McpUnavailableError, McpTimeoutError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must not fail a deploy
+            step.status = "warning"
+            step.detail = f"the package could not be re-read after the export ({exc}); no shipped record will be written"
+            step.finished_at = _now()
+            return None
+        changed = [u for u, r in post.items() if u in pre and r.token != pre[u].token]
+        step.status = "warning" if changed else "ok"
+        step.detail = (f"{len(changed)} object(s) changed during the export" if changed
+                       else f"re-read {len(post)} object(s): nothing changed during the export")
+        step.finished_at = _now()
+        return post
+
+    def _step_record_shipped(
+        self, report: RunReport, target_env: str, pre: dict[str, Any] | None, post: dict[str, Any] | None
+    ) -> None:
+        """After a verified successful deploy: record what shipped. Never fails a deploy that already succeeded."""
+        step = self._step(report, "record_shipped")
+        step.finished_at = _now()
+        if pre is None or post is None or not report.application_uuid:
+            step.status = "skipped"
+            step.detail = "there is no verified read of the package, so nothing was recorded as shipped (it stays pending)"
+            return
+        rows, left = verified_rows(pre, post)
+        try:
+            recorded = get_ledger(readonly=False).ship(
+                report.application_uuid, target_env, rows, ticket_id=report.ticket_id, run_id=report.run_id,
+                shipped_at=_utcnow(), evidence="export")
+        except Exception as exc:  # noqa: BLE001
+            step.status = "warning"
+            step.detail = f"the deploy succeeded but the shipped record could not be written: {exc}"
+            log.error("[%s] %s", report.run_id, step.detail)
+            return
+        step.status = "warning" if left else "ok"
+        step.detail = (f"recorded {recorded} object(s) as shipped to {target_env}"
+                       + (f"; {len(left)} left pending because they could not be verified" if left else ""))
+        step.data = {"recorded": [{"uuid": r["object_uuid"], "name": r["name"], "token": r["token"]} for r in rows],
+                     "left_pending": left}
+        for item in left:
+            log.warning("[%s] not recorded as shipped: %s: %s", report.run_id, item["name"] or item["uuid"], item["reason"])
+
+    async def run(
+        self, report: RunReport, target_env: str, *, inspect_first: bool = True, accept_drift: Any = ()
+    ) -> RunReport:
         """Promote report.package_uuid from SOURCE_ENV to target_env.
 
         When `inspect_first` is set (the default), the package is inspected on the
@@ -1677,6 +3032,16 @@ class DeploymentWorkflow:
         report.deploy_error = None
         report.deploy_error_code = None
         try:
+            drift = await self._step_drift_check(report, set(accept_drift or ()))
+            if drift["blocked"]:
+                # A controlled stop, like an unresolved inspection: nothing was exported or deployed.
+                report.deploy_state = "needs_attention"
+                report.deploy_error = drift["message"]
+                report.deploy_error_code = drift["code"]
+                report.deploy_finished_at = _now()
+                log.warning("[%s] %s", report.run_id, drift["message"])
+                return report
+
             export_uuid = await self._step_export(report)
             package_path = await self._step_download(report, export_uuid)
 
@@ -1690,9 +3055,13 @@ class DeploymentWorkflow:
                     log.warning("[%s] inspection unresolved; deploy withheld (needs_attention)", report.run_id)
                     return report
 
+            post = await self._step_post_read(report, drift["pre"])
             await self._step_deploy(report, target_env, package_path)
+            self._step_record_shipped(report, target_env, drift["pre"], post)
         except BaseException as exc:  # noqa: BLE001 - recorded on the run report
-            report.deploy_state = "failed"
+            # An unreadable poll answer proves neither success nor failure (the
+            # deploy may have run), so it ends needs_attention, not failed.
+            report.deploy_state = "needs_attention" if isinstance(exc, PollResponseError) else "failed"
             report.deploy_error = str(exc)
             report.deploy_error_code = error_code_for(exc)
             report.deploy_finished_at = _now()
@@ -1789,7 +3158,13 @@ class DeploymentWorkflow:
 
         objects = [{"uuid": o["uuid"], "type": o["type"]} for o in to_add.values() if o["type"]]
         result = await self._dev("addPackageObjects", {"uuid": report.package_uuid, "objects": objects})
-        if isinstance(result, dict) and (result.get("error") or result.get("failed")):
+        if not isinstance(result, dict):
+            # A plain-text answer is an error: never assume the fix was applied.
+            step.status = "failed"
+            step.detail = f"addPackageObjects did not confirm the objects: {str(result)[:300]}"
+            step.finished_at = _now()
+            raise DeploymentError(step.detail, details={"response": str(result)[:1000]})
+        if result.get("error") or result.get("failed"):
             step.status = "failed"
             step.detail = f"addPackageObjects reported a problem: {result.get('message') or result.get('failed')}"
             step.finished_at = _now()
@@ -1827,7 +3202,12 @@ class DeploymentWorkflow:
 
         name = (ref.get("name") or "").strip().casefold()
         if name:
-            matches = [(u, m) for u, m in inventory.items() if (m.get("name") or "").strip().casefold() == name]
+            matches = [
+                (u, m)
+                for u, m in inventory.items()
+                if (m.get("name") or "").strip().casefold() == name
+                and m.get("type") not in NAME_MATCH_EXCLUDED_TYPES
+            ]
             if len(matches) == 1:
                 return matches[0]
         return None
@@ -1935,7 +3315,12 @@ class DeploymentWorkflow:
                 f"inspection {inspection_uuid} did not finish within {DEPLOY_POLL_TIMEOUT}s on {target_env}",
                 details=_deploy_terminal_result(poll),
             )
-        result = _deploy_terminal_result(poll)
+        # An explicit error object stays readable (summarize_inspection reports it
+        # as api_error); plain text or an unknown status is a PollResponseError.
+        result = recognised_poll_record(
+            poll, tool="poll_inspection_status", subject=f"inspection {inspection_uuid}",
+            statuses=INSPECTION_POLL_STATUSES, allow_error_object=True,
+        )
         summary = summarize_inspection(result)
         step.data = {"inspection_uuid": inspection_uuid, "summary": summary, "result": result}
 
@@ -2024,8 +3409,88 @@ deployment = DeploymentWorkflow(hub)
 _background: set[asyncio.Task] = set()  # strong refs so tasks are not garbage collected
 
 
+# --------------------------------------------------------------------------- #
+# Persisting runs: a run waiting for review survives a restart
+# --------------------------------------------------------------------------- #
+# What a reviewed run still needs from its evidence is small: which versions are pending (and whether the
+# object was never published) and how each was attributed. That, the ticket payload and the application
+# inventory are stored with the report; the full evidence is not.
+def _slim_bundle(bundle: Any) -> dict[str, Any]:
+    return {
+        "pending": {u: {"tokens": [v.token for v in o.pending], "never_published": bool(getattr(o, "never_published", False))}
+                    for u, o in bundle.pending.by_uuid().items()},
+        "attribution": {u: [{"token": v.token, "klass": v.klass} for v in o.versions]
+                        for u, o in bundle.attribution.by_uuid().items()},
+    }
+
+
+def _unslim_bundle(data: dict[str, Any]) -> Any:
+    from types import SimpleNamespace as NS
+
+    pending = {u: NS(pending=[NS(token=t) for t in o["tokens"]], never_published=o["never_published"])
+               for u, o in data.get("pending", {}).items()}
+    attributed = {u: NS(versions=[NS(token=v["token"], klass=v["klass"]) for v in vs])
+                  for u, vs in data.get("attribution", {}).items()}
+    return NS(pending=NS(by_uuid=lambda: pending), attribution=NS(by_uuid=lambda: attributed), restored=True)
+
+
+def persist_run(report: "RunReport") -> None:
+    """Keep this run in the ledger. A dry run writes nothing. Never raises: a run must not fail over bookkeeping."""
+    if report.dry_run or picker_mode() != "v2":
+        return                                     # off and shadow modes write exactly what they always did
+    try:
+        context = None
+        if report.state == "needs_review" and report._resume is not None:
+            ctx = report._resume
+            context = json.dumps({
+                "payload": ctx["payload"].model_dump(mode="json"), "inventory": ctx["inventory"],
+                "bundle": _slim_bundle(ctx["bundle"])}, default=str)
+        get_ledger(readonly=False).save_run(
+            report.run_id, report.ticket_id, report.state, json.dumps(report.model_dump(mode="json"), default=str),
+            context, saved_at=_utcnow())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[%s] the run could not be saved to the ledger: %s", report.run_id, exc)
+
+
+def load_persisted_runs(limit: int = 200) -> int:
+    """At start-up: put saved runs back in the run store. A waiting run gets its review context back.
+
+    Never creates the ledger file. Returns the number of runs restored.
+    """
+    if not Path(PICKER_DB_PATH).exists():
+        return 0
+    try:
+        rows = get_ledger(readonly=False).load_runs(limit)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("saved runs could not be read from the ledger: %s", exc)
+        return 0
+    restored = 0
+    for row in rows:
+        try:
+            report = RunReport.model_validate(json.loads(row["report_json"]))
+            if report.state == "needs_review" and row["context_json"]:
+                ctx = json.loads(row["context_json"])
+                report._resume = {
+                    "payload": JiraWebhookPayload.model_validate(ctx["payload"]),
+                    "inventory": ctx["inventory"], "bundle": _unslim_bundle(ctx["bundle"])}
+            elif report.state in ("running", "queued"):
+                report.state = "failed"
+                report.error = "the orchestrator restarted while this run was in progress"
+                report.error_code = "interrupted_by_restart"
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stop the rest
+            log.warning("saved run %s could not be restored: %s", row.get("run_id"), exc)
+            continue
+        store.restore(report)
+        restored += 1
+    if restored:
+        log.info("restored %d run(s) from the ledger (%d waiting for review)", restored,
+                 sum(1 for r in store.list(limit) if r.state == "needs_review"))
+    return restored
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    load_persisted_runs()
     if not WEBHOOK_TOKEN:
         log.warning(
             "JIRA_WEBHOOK_TOKEN is not set: /webhook/jira accepts unauthenticated requests. "
@@ -2075,19 +3540,27 @@ async def jira_webhook(
     payload: JiraWebhookPayload,
     request: Request,
     sync: bool = Query(False, description="Run the workflow inline and return its terminal status code"),
+    dry_run: bool = Query(
+        False,
+        description="Pick and validate objects but create no package. Only read-only Dev MCP tools are called.",
+    ),
     x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
 ):
     """Receive a Jira status-change event and package Appian objects when ready."""
     _require_token(x_webhook_token)
 
     log.info(
-        "Webhook: %s status=%r seeds=%d app=%s target=%s",
+        "Webhook: %s status=%r seeds=%d app=%s target=%s dry_run=%s",
         payload.ticket_id,
         payload.status,
         len(payload.metadata.appian_objects_to_package),
         payload.metadata.application_name or payload.metadata.application_uuid or "default",
         payload.metadata.target_env,
+        dry_run,
     )
+
+    if payload.is_in_progress:
+        return await record_in_progress(payload, dry_run=dry_run)
 
     if not payload.is_trigger:
         return JSONResponse(
@@ -2105,12 +3578,13 @@ async def jira_webhook(
         ticket_id=payload.ticket_id,
         jira_status=payload.status,
         target_env=payload.metadata.target_env,
+        dry_run=dry_run,
     )
     await store.create(report)
 
     if sync:
         try:
-            await workflow.run(payload, report)
+            await workflow.run(payload, report, dry_run=dry_run)
         except BaseException as exc:  # noqa: BLE001 - mapped onto a status code
             return JSONResponse(
                 status_code=http_status_for(exc),
@@ -2124,7 +3598,7 @@ async def jira_webhook(
             )
         return JSONResponse(status_code=status.HTTP_200_OK, content={"action": "completed", "run": report.model_dump()})
 
-    task = asyncio.create_task(_run_detached(payload, report), name=f"pkg:{report.run_id}")
+    task = asyncio.create_task(_run_detached(payload, report, dry_run=dry_run), name=f"pkg:{report.run_id}")
     _background.add(task)
     task.add_done_callback(_background.discard)
 
@@ -2134,23 +3608,95 @@ async def jira_webhook(
             run_id=report.run_id,
             ticket_id=payload.ticket_id,
             status_url=str(request.url_for("get_run", run_id=report.run_id)),
-            message=f"Packaging workflow started for {payload.ticket_id}.",
+            message=(
+                f"Dry run started for {payload.ticket_id}; no package will be created."
+                if dry_run
+                else f"Packaging workflow started for {payload.ticket_id}."
+            ),
         ).model_dump(),
     )
 
 
-async def _run_detached(payload: JiraWebhookPayload, report: RunReport) -> None:
+async def record_in_progress(payload: JiraWebhookPayload, *, dry_run: bool) -> JSONResponse:
+    """Handle a ticket moving to In Progress: start its work window.
+
+    Records an `inflight` row and a snapshot of `{uuid: lastModifiedOn}` for the
+    application, then answers 200. At Ready for Test, objects whose
+    `lastModifiedOn` moved since the snapshot are the ticket's changed set. A
+    failed snapshot is reported in the response but does not fail the event: the
+    row is still recorded and the clock window is the fallback.
+
+    A dry-run request records nothing and calls nothing.
+    """
+    meta = payload.metadata
+    raw_developers = meta.developers or ([meta.assignee] if meta.assignee else [])
+    developers = map_developers(raw_developers, EVIDENCE_CONFIG)
+    unmapped = [d.jira for d in developers if not d.appian]
+    body: dict[str, Any] = {
+        "action": "in_progress_recorded",
+        "ticket_id": payload.ticket_id,
+        "developers": [{"jira": d.jira, "appian": d.appian} for d in developers],
+        "unmapped_developers": unmapped,
+    }
+    if dry_run:
+        body.update(action="in_progress_dry_run", message="Dry run: nothing was recorded.")
+        return JSONResponse(status_code=status.HTTP_200_OK, content=body)
+
+    try:
+        app_uuid, app_name = await workflow.resolve_application_ref(payload)
+    except BaseException as exc:  # noqa: BLE001 - mapped onto a status code
+        return JSONResponse(
+            status_code=http_status_for(exc),
+            content={"action": "failed", "error_code": error_code_for(exc), "error": str(exc), "ticket_id": payload.ticket_id},
+        )
+
+    env = meta.target_env
+    ledger = get_ledger(readonly=False)
+    configured = EVIDENCE_CONFIG.baseline_for(app_uuid, app_name)
+    if configured is not None:
+        ledger.seed_baseline_if_absent(app_uuid, env, configured)
+    started_at = parse_ts(payload.timestamp) or _utcnow()
+    ledger.record_in_progress(
+        payload.ticket_id, app_uuid,
+        assignee=meta.assignee or (raw_developers[0] if raw_developers else None),
+        appian_user=next((d.appian for d in developers if d.appian), None),
+        developers=[{"jira": d.jira, "appian": d.appian} for d in developers],
+        started_at=started_at,
+    )
+
+    snapshot: dict[str, Any]
+    taken_at = _utcnow()
+    try:
+        objects = await take_snapshot(EvidenceContext(workflow._dev), app_uuid)
+        ledger.save_snapshot(payload.ticket_id, app_uuid, taken_at, objects)
+        snapshot = {"status": "stored", "objects": len(objects), "taken_at": taken_at.isoformat()}
+    except Exception as exc:  # noqa: BLE001 - the event itself was recorded
+        log.warning("[%s] In Progress snapshot failed: %s", payload.ticket_id, exc)
+        snapshot = {"status": "failed", "error": str(exc)[:300]}
+
+    body.update(application_uuid=app_uuid, started_at=started_at.isoformat(), snapshot=snapshot)
+    log.info("In Progress recorded for %s (%s); snapshot %s", payload.ticket_id, app_name or app_uuid, snapshot["status"])
+    return JSONResponse(status_code=status.HTTP_200_OK, content=body)
+
+
+async def _run_detached(payload: JiraWebhookPayload, report: RunReport, *, dry_run: bool = False) -> None:
     """Background entry point: failures live on the run report, not the response."""
     try:
-        await workflow.run(payload, report)
+        await workflow.run(payload, report, dry_run=dry_run)
     except BaseException:  # noqa: BLE001 - already recorded by workflow.run
         log.warning("[%s] run finished with state=%s (%s)", report.run_id, report.state, report.error_code)
 
 
-async def _deploy_detached(report: RunReport, target_env: str, inspect_first: bool) -> None:
+async def _deploy_detached(
+    report: RunReport, target_env: str, inspect_first: bool, accept_drift: list[str] | None = None
+) -> None:
     """Background entry point for a deploy: failures live on the run report."""
     try:
-        await deployment.run(report, target_env, inspect_first=inspect_first)
+        try:
+            await deployment.run(report, target_env, inspect_first=inspect_first,
+                                 **({"accept_drift": accept_drift} if accept_drift else {}))
+        finally:
+            persist_run(report)
     except BaseException:  # noqa: BLE001 - already recorded by deployment.run
         log.warning(
             "[%s] deploy finished with deploy_state=%s (%s)",
@@ -2186,6 +3732,11 @@ async def deploy_run(
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No run {run_id!r}")
 
     # The run must have produced a package to deploy.
+    if report.dry_run:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"Run {run_id!r} was a dry run and created no package. Run it again without dry_run to deploy.",
+        )
     if report.state != "succeeded" or not report.package_uuid:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -2202,10 +3753,14 @@ async def deploy_run(
 
     # Validate the target against what the Deployment MCP actually knows.
     try:
-        envs = await hub.call(DEPLOY_MCP, "list_environments", {})
+        known = require_environment_names(await hub.call(DEPLOY_MCP, "list_environments", {}))
+    except McpUnexpectedResponseError as exc:
+        # The server answered, but not with environments: say so, not "unknown target_env".
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, f"Deployment MCP returned an unusable environment list: {exc}"
+        ) from exc
     except McpError as exc:
         raise HTTPException(http_status_for(exc), f"Deployment MCP unavailable: {exc}") from exc
-    known = normalize_env_names(envs)
     if not any(n.casefold() == body.target_env.casefold() for n in known):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -2221,7 +3776,11 @@ async def deploy_run(
 
     if sync:
         try:
-            await deployment.run(report, body.target_env, inspect_first=body.inspect_first)
+            try:
+                await deployment.run(report, body.target_env, inspect_first=body.inspect_first,
+                                     **({"accept_drift": body.accept_drift} if body.accept_drift else {}))
+            finally:
+                persist_run(report)
         except BaseException as exc:  # noqa: BLE001 - mapped onto a status code
             return JSONResponse(
                 status_code=http_status_for(exc),
@@ -2238,7 +3797,8 @@ async def deploy_run(
     # Detached: flip state to running now so an immediate re-POST is rejected.
     report.deploy_state = "running"
     report.deploy_target_env = body.target_env
-    task = asyncio.create_task(_deploy_detached(report, body.target_env, body.inspect_first), name=f"deploy:{run_id}")
+    task = asyncio.create_task(
+        _deploy_detached(report, body.target_env, body.inspect_first, body.accept_drift), name=f"deploy:{run_id}")
     _background.add(task)
     task.add_done_callback(_background.discard)
 
@@ -2265,6 +3825,175 @@ async def get_run(run_id: str) -> RunReport:
 @app.get("/runs")
 async def list_runs(limit: int = Query(20, ge=1, le=200)) -> list[RunReport]:
     return store.list(limit)
+
+
+async def _resume_detached(report: RunReport, body: ReviewRequest, plan: ReviewPlan) -> None:
+    """Background entry point for a reviewed run: failures live on the run report."""
+    try:
+        await workflow.resume(report, body, plan)
+    except BaseException:  # noqa: BLE001 - already recorded by workflow.resume
+        log.warning("[%s] reviewed run finished with state=%s (%s)", report.run_id, report.state, report.error_code)
+
+
+@app.post(
+    "/runs/{run_id}/review",
+    responses={
+        200: {"description": "The run continued inline (sync) or was held"},
+        202: {"description": "Review accepted; the run continues in the background"},
+        404: {"description": "No such run"},
+        409: {"description": "The run is not waiting for review"},
+        422: {"description": "A decision cannot be applied; nothing changed"},
+    },
+)
+async def review_run(
+    run_id: str,
+    body: ReviewRequest,
+    request: Request,
+    sync: bool = Query(False, description="Continue the run inline and return its terminal status code"),
+    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
+):
+    """A person's decisions on a `needs_review` run (PICKER_MODE=v2): include, exclude and conflict decisions."""
+    _require_token(x_webhook_token)
+    report = store.get(run_id)
+    if report is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No run {run_id!r}")
+    if report.state != "needs_review" or report._resume is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Run {run_id!r} is {report.state!r}; only a run waiting for review (needs_review) can be reviewed.")
+    try:
+        plan = workflow.plan_review(report, body)
+    except ReviewRejectedError as exc:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"action": "rejected", "error_code": exc.code, "error": str(exc), "details": exc.details})
+    if plan.hold:
+        workflow.hold(report, body, plan)
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"action": "held", "run": report.model_dump()})
+    if sync:
+        try:
+            await workflow.resume(report, body, plan)
+        except BaseException as exc:  # noqa: BLE001 - mapped onto a status code
+            return JSONResponse(
+                status_code=http_status_for(exc),
+                content={"action": "failed", "error_code": error_code_for(exc), "error": str(exc),
+                         "details": getattr(exc, "details", None), "run": report.model_dump()})
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"action": "completed", "run": report.model_dump()})
+    report.state = "running"                       # a second POST is now refused
+    task = asyncio.create_task(_resume_detached(report, body, plan), name=f"review:{run_id}")
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={"action": "accepted", "run_id": run_id, "status_url": str(request.url_for("get_run", run_id=run_id)),
+                 "message": f"Review of run {run_id} accepted; it continues in the background."})
+
+
+# --------------------------------------------------------------------------- #
+# The ledger: mark shipped, release a ticket, and a read-only view
+# --------------------------------------------------------------------------- #
+async def _resolve_app_param(app_ref: str) -> tuple[str, str | None]:
+    """An application given by uuid or by exact (case-insensitive) name, found through the Dev MCP."""
+    listing = require_dict(
+        await workflow._dev("listApplications", {"query": app_ref, "limit": 50}), tool="listApplications", server=DEV_MCP)
+    for row in PackagingWorkflow._rows(listing, "items"):
+        if str(row.get("uuid")) == app_ref or str(row.get("name") or "").casefold() == app_ref.casefold():
+            return str(row["uuid"]), row.get("name")
+    raise HTTPException(status.HTTP_404_NOT_FOUND, f"No application {app_ref!r}")
+
+
+class MarkShippedRequest(BaseModel):
+    """Body for POST /ledger/mark-shipped: tell the ledger that objects already reached an environment."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    app: str = Field(..., min_length=1)
+    env: str = Field(..., min_length=1, max_length=120)
+    objects: list[str] = Field(..., min_length=1, description="Object uuids or exact names")
+    note: str | None = None
+    marked_by: str | None = None
+
+
+@app.post("/ledger/mark-shipped")
+async def mark_shipped(body: MarkShippedRequest, x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token")):
+    """Record objects as shipped at their CURRENT non-draft version, read live (for a manual deploy)."""
+    _require_token(x_webhook_token)
+    app_uuid, app_name = await _resolve_app_param(body.app)
+    inventory, issues = await load_app_inventory(workflow._dev, app_uuid)
+    if issues:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"The inventory of {body.app!r} could not be loaded completely: {issues}")
+    resolved: dict[str, dict[str, Any]] = {}
+    problems: list[str] = []
+    for ref in body.objects:
+        hits = [u for u in ([ref] if ref in inventory else [])] or [
+            u for u, m in inventory.items() if (m.get("name") or "").casefold() == ref.casefold()]
+        if len(hits) != 1:
+            problems.append(f"{ref!r}: " + ("not in this application" if not hits else f"ambiguous ({len(hits)} objects share that name)"))
+            continue
+        resolved[hits[0]] = {"uuid": hits[0], "name": inventory[hits[0]].get("name"), "type": inventory[hits[0]].get("type")}
+    if problems:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "; ".join(problems))
+    reads = await read_tokens(EvidenceContext(workflow._dev), list(resolved.values()))
+    unreadable = [f"{r.name or r.uuid}: {r.error}" for r in reads.values() if r.error]
+    if unreadable:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not read the current version of: " + "; ".join(unreadable))
+    rows = [{"object_uuid": u, "token": r.token, "saved_on": r.saved_on, "name": r.name, "type": r.type}
+            for u, r in reads.items()]
+    get_ledger(readonly=False).ship(
+        app_uuid, body.env, rows, ticket_id=None, run_id=None, shipped_at=_utcnow(), evidence="manual",
+        marked_by=body.marked_by, note=body.note)
+    log.info("mark-shipped: %d object(s) of %s to %s by %s", len(rows), app_name or app_uuid, body.env, body.marked_by)
+    return {"app_uuid": app_uuid, "env": body.env, "marked": [
+        {"uuid": r["object_uuid"], "name": r["name"], "type": r["type"], "token": r["token"]} for r in rows]}
+
+
+@app.post("/tickets/{ticket_id}/release")
+async def release_ticket(
+    ticket_id: str,
+    app: str | None = Query(None, description="Limit to one application (uuid or name); default: every application"),
+    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
+):
+    """Release this ticket's UNSHIPPED claims, so other tickets can ship those versions. Shipped claims stay."""
+    _require_token(x_webhook_token)
+    app_uuid = (await _resolve_app_param(app))[0] if app else None
+    released = get_ledger(readonly=False).release_ticket(app_uuid, ticket_id)
+    log.info("released %d claim(s) of %s", len(released), ticket_id)
+    return {"ticket_id": ticket_id, "app_uuid": app_uuid, "count": len(released), "released": [
+        {"uuid": c.object_uuid, "name": c.name, "type": c.type, "token": c.token, "run_id": c.run_id} for c in released]}
+
+
+@app.get("/ledger")
+async def ledger_view(
+    app: str = Query(..., min_length=1, description="Application uuid or name"),
+    env: str = Query(..., min_length=1, description="The environment whose shipped state to read"),
+    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
+):
+    """What is pending, what is claimed and what has shipped. Read-only: it writes nothing, in Appian or the ledger."""
+    _require_token(x_webhook_token)
+    token = _DRY_RUN.set(True)                        # only get*, list* and validate* tools can be called
+    try:
+        app_uuid, app_name = await _resolve_app_param(app)
+        inventory, issues = await load_app_inventory(workflow._dev, app_uuid)
+        ledger = get_ledger(readonly=True)
+        pending = await discover_pending(
+            EvidenceContext(workflow._dev), ledger, EVIDENCE_CONFIG, app_uuid=app_uuid, app_name=app_name,
+            env=env, inventory=inventory)
+    finally:
+        _DRY_RUN.reset(token)
+    shipped = ledger.shipped_for(app_uuid, env)
+    return {
+        "app": {"uuid": app_uuid, "name": app_name}, "env": env,
+        "baseline": pending.baseline.isoformat() if pending.baseline else None,
+        "inventory_issues": issues,
+        "pending": [{"uuid": o.uuid, "name": o.name, "type": o.type, "versions": [v.token for v in o.pending],
+                     "previous_version": o.previous_token} for o in pending.objects],
+        "claimed": [{"uuid": c.object_uuid, "name": c.name, "type": c.type, "token": c.token, "ticket_id": c.ticket_id,
+                     "run_id": c.run_id, "claimed_at": c.claimed_at.isoformat() if c.claimed_at else None,
+                     "carries": c.carries} for c in ledger.all_claims(app_uuid)],
+        "shipped": [{"uuid": u, "name": r.name or (inventory.get(u) or {}).get("name"), "type": r.type,
+                     "token": r.version_token, "shipped_at": r.shipped_at.isoformat(), "ticket_id": r.ticket_id,
+                     "evidence": r.evidence, "in_inventory": u in inventory} for u, r in shipped.items()],
+    }
 
 
 @app.get("/healthz")
@@ -2302,10 +4031,10 @@ async def environments():
     disabled control rather than break.
     """
     try:
-        result = await hub.call(DEPLOY_MCP, "list_environments", {})
+        names = require_environment_names(await hub.call(DEPLOY_MCP, "list_environments", {}))
     except (McpError, WorkflowError) as exc:
         return {"environments": [], "available": False, "detail": str(exc)}
-    return {"environments": normalize_env_names(result), "available": True}
+    return {"environments": names, "available": True}
 
 
 @app.get("/mcp/tools")
