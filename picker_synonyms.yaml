@@ -1,0 +1,26 @@
+# Synonyms for the shadow-mode intent matcher (picker_intent.py).
+#
+# groups:  words that mean the same thing when a ticket describes a change.
+#          Each line is one group. Matching also ignores plurals and uses the
+#          first four letters of each word, so list "grid" and not "grids".
+# phrases: two-word spellings that are rewritten to one word before matching.
+#
+# Start small. Add a group only when a real ticket missed an object because
+# the ticket and the object used different words.
+
+groups:
+  - [grid, list, table, report]
+  - [dropdown, picklist, select]
+  - [page, screen, form, interface, view]
+  - [priority, severity, urgency]
+  - [label, caption, heading, title]
+  - [customer, client]
+  - [employee, staff]
+  - [budget, cost]
+  - [status, state, stage]
+  - [region, area, territory]
+
+phrases:
+  "drop down": dropdown
+  "pick list": picklist
+  "drop-down": dropdown

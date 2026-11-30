@@ -1,3 +1,6 @@
+# Picker ledger (SQLite) - local state, never commit
+state/
+
 # Python
 __pycache__/
 *.py[cod]
@@ -26,3 +29,10 @@ runs_dump.json
 .DS_Store
 .vscode/
 .idea/
+
+# Replay harness output and its derived cache (never the ledger)
+replay-out/
+
+# Local MCP servers (machine specific)
+appian-deployment-mcp/
+appian-dev-mcp-server/
