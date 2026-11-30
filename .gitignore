@@ -13,7 +13,7 @@ env/
 uv.lock
 
 # Local MCP config / secrets — never commit
-.kiro/settings/mcp.json
+.kiro/settings/
 *.env
 .env
 

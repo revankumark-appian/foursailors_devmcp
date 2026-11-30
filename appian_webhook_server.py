@@ -2305,7 +2305,10 @@ async def environments():
         result = await hub.call(DEPLOY_MCP, "list_environments", {})
     except (McpError, WorkflowError) as exc:
         return {"environments": [], "available": False, "detail": str(exc)}
-    return {"environments": normalize_env_names(result), "available": True}
+    # The source environment is never a valid deploy target (the deploy endpoint
+    # rejects it), so don't offer it in the picker.
+    names = [n for n in normalize_env_names(result) if n.casefold() != SOURCE_ENV.casefold()]
+    return {"environments": names, "available": True}
 
 
 @app.get("/mcp/tools")
