@@ -43,7 +43,11 @@ WEBHOOK_TOKEN = os.getenv("JIRA_WEBHOOK_TOKEN")  # sent if the orchestrator requ
 PAYLOAD_FILE = Path(__file__).with_name("jira_payloads.json")
 
 TRIGGER_STATUS = "ready for test"
-COLUMNS = ["to do", "in progress", "code review", TRIGGER_STATUS, "done"]
+# Moving a card here fires the In Progress event, which starts the ticket's work
+# window in the orchestrator (the change-evidence snapshot). Must match the
+# orchestrator's IN_PROGRESS_STATUS.
+IN_PROGRESS_STATUS = os.getenv("IN_PROGRESS_STATUS", "in progress").strip().casefold()
+COLUMNS = ["to do", IN_PROGRESS_STATUS, "code review", TRIGGER_STATUS, "done"]
 
 # Ticket ids must satisfy the orchestrator's own pattern.
 TICKET_PATTERN = r"^[A-Z][A-Z0-9_]*-\d+$"
@@ -109,6 +113,9 @@ class TicketCreate(BaseModel):
     expand_dependencies: bool = True
     expansion_depth: int = Field(default=1, ge=0, le=5)
     status: str = Field(default="to do")
+    # Sent as metadata.assignee. The format (account id, email or display name)
+    # must match the orchestrator's JIRA_USER_ID_FORMAT.
+    assignee: str | None = Field(default=None, max_length=255)
 
     @field_validator("objects", mode="before")
     @classmethod
@@ -175,9 +182,11 @@ class DeployResult(BaseModel):
 
 
 class RunResult(BaseModel):
-    state: Literal["idle", "sending", "succeeded", "failed"] = "idle"
+    # `needs_review` and `held` come from PICKER_MODE=v2: the proposal needs a person, or a reviewer held it.
+    state: Literal["idle", "sending", "succeeded", "failed", "needs_review", "held"] = "idle"
     http_status: int | None = None
     run_id: str | None = None
+    proposal_counts: dict[str, int] | None = None
     package_name: str | None = None
     package_uuid: str | None = None
     selected: list[dict[str, Any]] = Field(default_factory=list)
@@ -204,6 +213,9 @@ class Ticket(BaseModel):
     created_at: str
     history: list[dict[str, str]] = Field(default_factory=list)
     run: RunResult = Field(default_factory=RunResult)
+    assignee: str | None = None
+    # Orchestrator's answer to the last In Progress event (None until one fires).
+    in_progress: dict[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -276,6 +288,9 @@ def build_payload(ticket: Ticket) -> dict[str, Any]:
         metadata["expand_dependencies"] = False
     elif ticket.expansion_depth != 1:
         metadata["expansion_depth"] = ticket.expansion_depth
+    # Only when set: the orchestrator treats an absent assignee as "no developer".
+    if ticket.assignee:
+        metadata["assignee"] = ticket.assignee
 
     return {
         "ticket_id": ticket.ticket_id,
@@ -285,6 +300,34 @@ def build_payload(ticket: Ticket) -> dict[str, Any]:
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "metadata": metadata,
     }
+
+
+def build_in_progress_payload(ticket: Ticket) -> dict[str, Any]:
+    """The In Progress event: same shape as the trigger, different status."""
+    payload = build_payload(ticket)
+    payload["status"] = IN_PROGRESS_STATUS
+    payload["event_id"] = f"evt-{uuid_lib.uuid4().hex[:10]}"
+    return payload
+
+
+async def fire_in_progress(ticket: Ticket) -> None:
+    """Tell the orchestrator the ticket started. Best effort: a failure is logged
+    on the ticket and never blocks moving the card."""
+    payload = build_in_progress_payload(ticket)
+    headers = {"X-Webhook-Token": WEBHOOK_TOKEN} if WEBHOOK_TOKEN else {}
+    try:
+        async with httpx.AsyncClient(timeout=120.0, headers=headers) as client:
+            resp = await client.post(f"{ORCHESTRATOR_URL}/webhook/jira", json=payload)
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {"error": resp.text[:300]}
+        ticket.in_progress = {"http_status": resp.status_code, **body}
+        log.info("%s -> %s (HTTP %s, snapshot %s)", ticket.ticket_id, IN_PROGRESS_STATUS, resp.status_code,
+                 (body.get("snapshot") or {}).get("status"))
+    except httpx.HTTPError as exc:
+        ticket.in_progress = {"http_status": None, "error": f"could not reach the orchestrator: {exc}"}
+        log.warning("%s In Progress event failed: %s", ticket.ticket_id, exc)
 
 
 async def fire_webhook(ticket: Ticket) -> None:
@@ -332,6 +375,11 @@ async def fire_webhook(ticket: Ticket) -> None:
             ticket.run.package_name,
             len(ticket.run.selected),
         )
+    elif resp.status_code == 200 and run.get("state") in ("needs_review", "held"):
+        # Not a failure: the orchestrator is waiting for a person (POST /runs/{run_id}/review) or was told to hold.
+        ticket.run.state = run["state"]
+        ticket.run.proposal_counts = (run.get("proposal") or {}).get("counts")
+        log.info("%s is %s (%s)", ticket.ticket_id, ticket.run.state, ticket.run.proposal_counts)
     else:
         ticket.run.state = "failed"
         ticket.run.error_code = body.get("error_code") or run.get("error_code") or "error"
@@ -387,7 +435,8 @@ async def fire_deploy(ticket: Ticket, target_env: str) -> None:
     elif deploy_state == "needs_attention":
         d.state = "needs_attention"
         d.error_code = "needs_attention"
-        d.error = "Inspection reported problems the auto-fix could not resolve; deploy withheld."
+        # The orchestrator says why: an unresolved inspection, or an object saved since packaging (drift).
+        d.error = run.get("deploy_error") or "Inspection reported problems the auto-fix could not resolve; deploy withheld."
         log.warning("%s deploy needs attention", ticket.ticket_id)
     else:
         d.state = "failed"
@@ -481,6 +530,7 @@ async def create_ticket(payload: TicketCreate) -> Ticket:
         status=payload.status,
         created_at=datetime.now(timezone.utc).isoformat(),
         history=[{"status": payload.status, "at": datetime.now(timezone.utc).isoformat()}],
+        assignee=(payload.assignee or "").strip() or None,
     )
     await store.add(ticket)
     log.info("Created %s (%s) seeds=%s", ticket.ticket_id, ticket.summary, ticket.objects)
@@ -488,6 +538,8 @@ async def create_ticket(payload: TicketCreate) -> Ticket:
     # Created directly in the trigger column: fire straight away.
     if ticket.status == TRIGGER_STATUS:
         _spawn(fire_webhook(ticket))
+    elif ticket.status == IN_PROGRESS_STATUS:
+        _spawn(fire_in_progress(ticket))
     return ticket
 
 
@@ -499,6 +551,8 @@ async def move_ticket(ticket_id: str, change: StatusChange) -> Ticket:
     ticket.status = change.status
     ticket.history.append({"status": change.status, "at": datetime.now(timezone.utc).isoformat()})
 
+    if change.status == IN_PROGRESS_STATUS and previous != IN_PROGRESS_STATUS:
+        _spawn(fire_in_progress(ticket))
     if change.status == TRIGGER_STATUS and previous != TRIGGER_STATUS:
         _spawn(fire_webhook(ticket))
     elif change.status != TRIGGER_STATUS:
@@ -754,6 +808,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <label for="application">Application</label>
     <input type="text" id="application" required>
 
+    <label for="assignee">Assignee <span style="font-weight:400">(optional)</span></label>
+    <input type="text" id="assignee" placeholder="in the orchestrator's JIRA_USER_ID_FORMAT">
+    <div class="hint">
+      Sent with the ticket so the orchestrator can tell whose changes are whose.
+    </div>
+
     <label for="comments">Comments <span class="req">&larr; the orchestrator reads this</span></label>
     <textarea id="comments" rows="4">I changed the project recordtype by adding a region field.</textarea>
     <div class="hint">
@@ -993,6 +1053,15 @@ function renderResult(t) {
          + ' \u00b7 ' + r.selected.length + ' objects</b><ul class="objlist">' + items + '</ul>'
          + renderDeploy(t) + '</div>';
   }
+  if (r.state === 'needs_review' || r.state === 'held') {
+    // PICKER_MODE=v2: the orchestrator is waiting for a person, or a reviewer held the run.
+    const c = r.proposal_counts || {};
+    return '<div class="result"><b>' + (r.state === 'held' ? 'Held by a reviewer' : 'Needs review') + '</b>'
+      + '<div>' + esc(String(c.auto || 0)) + ' auto, ' + esc(String(c.review || 0)) + ' review, '
+      + esc(String(c.excluded || 0)) + ' excluded, ' + esc(String(c.conflicts || 0)) + ' conflict(s)</div>'
+      + (r.state === 'held' ? '<div class="hint">Nothing was packaged or claimed.</div>'
+         : '<div class="hint">POST /runs/' + esc(r.run_id || '') + '/review to continue.</div>') + '</div>';
+  }
   if (r.state === 'failed') {
     const un = (r.unresolved || []).map(u =>
       '<li>' + esc(u.requested) + ': ' + esc(u.error) + '</li>').join('');
@@ -1046,7 +1115,7 @@ function render() {
         '<div class="title">' + esc(t.summary) + '</div>' +
         '<div class="tags">' + seeds + '</div>' +
         '<div class="meta">' + esc(t.application_name) + ' \u00b7 ' + esc(t.target_env)
-          + ' \u00b7 ' + depth + '</div>' +
+          + ' \u00b7 ' + depth + (t.assignee ? ' \u00b7 ' + esc(t.assignee) : '') + '</div>' +
         renderResult(t) +
         '<div class="actions">' +
           (t.run.state !== 'idle' ? '<button data-act="detail">Details</button>' : '') +
@@ -1232,6 +1301,7 @@ $('create').addEventListener('submit', async (e) => {
     expand_dependencies: $('expand').checked,
     expansion_depth: parseInt($('depth').value, 10) || 0,
     status: $('status').value,
+    assignee: $('assignee').value.trim() || null,
   };
   try {
     const t = await api('/api/tickets', {
