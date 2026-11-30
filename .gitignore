@@ -36,3 +36,7 @@ replay-out/
 # Local MCP servers (machine specific)
 appian-deployment-mcp/
 appian-dev-mcp-server/
+
+# Local MCP servers (machine specific)
+appian-deployment-mcp/
+appian-dev-mcp-server/

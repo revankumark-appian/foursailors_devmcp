@@ -1,0 +1,21 @@
+# EXAMPLE ONLY. Every value here is fictional. It is skipped by the replay unless you pass --include-example.
+# Copy it to stories/<TICKET>.yaml and fill in a real story.
+example: true            # marks this file as a sample; delete this line in a real story
+ticket_id: EXAMPLE-1
+application: Project Tracker
+text: >
+  Added a Region field to the Project record type and showed it on the project list grid.
+developers:
+  - example.developer    # Appian usernames. An empty list means "unknown": the picker then works from the window alone
+work_start: 2026-01-12T09:00:00Z
+work_end: 2026-01-12T16:30:00Z
+baseline: 2026-01-10T00:00:00Z
+manual_package: "EXAMPLE-1 hand built"
+notes: Fictional story used to show the file format.
+gold_overrides:
+  add:
+    - uuid: 00000000-0000-4000-8000-000000000001
+      reason: The developer forgot this object in the package, but it was needed.
+  remove:
+    - uuid: 00000000-0000-4000-8000-000000000002
+      reason: Added to the package by mistake; it belongs to another ticket.
