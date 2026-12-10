@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import uuid as uuid_lib
@@ -52,12 +53,29 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
 from pathlib import Path
 
+from dataclasses import replace as dc_replace
+
+from console_config import (
+    ConfigError,
+    ConsoleConfig,
+    ConsoleConfigStore,
+    Environment,
+    check_api_version,
+    check_env_name,
+    env_var_names,
+    managed_var_names,
+    normalize_domain as normalize_env_domain,
+)
+from console_views import slim_detail, slim_summary
 from appian_mcp_client import (
     McpError,
     McpHub,
@@ -125,7 +143,11 @@ DEFAULT_APP_UUID = os.getenv("APPIAN_DEFAULT_APP_UUID", "_a-0000f098-a220-8000-9
 
 PACKAGE_NAME_TEMPLATE = os.getenv("PACKAGE_NAME_TEMPLATE", "{ticket_id} Auto Package")
 FAIL_ON_VALIDATION_ERRORS = os.getenv("FAIL_ON_VALIDATION_ERRORS", "true").lower() in {"1", "true", "yes"}
-WEBHOOK_TOKEN = os.getenv("JIRA_WEBHOOK_TOKEN")  # optional shared secret
+# Shared secret, required as X-Webhook-Token on EVERY route once set (see require_token).
+WEBHOOK_TOKEN = (os.getenv("JIRA_WEBHOOK_TOKEN") or "").strip() or None
+# The orchestrator is reachable from outside this machine (a tunnel): refuse to start without a token, and
+# switch off the OpenAPI docs, which no route dependency protects.
+PUBLIC_MODE = os.getenv("PUBLIC_MODE", "false").lower() in {"1", "true", "yes"}
 AUTOSTART_MCP = os.getenv("MCP_AUTOSTART", "true").lower() in {"1", "true", "yes"}
 
 DEFAULT_EXPANSION_DEPTH = int(os.getenv("EXPANSION_DEPTH", "1"))
@@ -170,6 +192,10 @@ PICKER_DB_PATH = os.getenv("PICKER_DB_PATH") or str(Path(__file__).resolve().par
 # JIRA_TO_APPIAN_USERS, JIRA_USER_ID_FORMAT, WORK_WINDOW_BUFFER_MINUTES,
 # PICKER_BASELINE_ISO and PICKER_SYSTEM_ACCOUNTS are read by EvidenceConfig.
 EVIDENCE_CONFIG = EvidenceConfig.from_env()
+# Release Console: the user mapping and the deployment environments live in this file once it exists (seeded on
+# first start from JIRA_TO_APPIAN_USERS / JIRA_USER_ID_FORMAT and the Deployment MCP env block in mcp.json),
+# and from then on win over those settings. Holds API keys: git-ignored under state/, never returned.
+CONSOLE_CONFIG_PATH = os.getenv("CONSOLE_CONFIG_PATH") or str(Path(__file__).resolve().parent / "state" / "console_config.json")
 # Phase 3 (shadow): change summaries and the intent matcher. PICKER_TMP_DIR is
 # where per-run temp dirs for expression files go (system temp when unset);
 # TEXT_MATCH_THRESHOLD, TEXT_MATCH_STRONG_THRESHOLD and PICKER_SYNONYMS_FILE
@@ -1203,6 +1229,7 @@ class RunReport(BaseModel):
     # not resolve - the package exists but was deliberately not deployed.
     deploy_state: Literal["none", "running", "succeeded", "failed", "needs_attention"] = "none"
     deploy_target_env: str | None = None
+    deploy_requested_by: str | None = None
     export_uuid: str | None = None
     inspection_uuid: str | None = None
     deploy_uuid: str | None = None
@@ -1261,6 +1288,8 @@ class DeployRequest(BaseModel):
     inspect_first: bool = True
     # Objects that were saved after packaging and may ship anyway (the drift check, Phase 5b).
     accept_drift: list[str] = Field(default_factory=list)
+    # Who asked (the Release Console sends the logged-in Appian user). Recorded on the run.
+    requested_by: str | None = Field(default=None, max_length=200)
 
 
 class WebhookAccepted(BaseModel):
@@ -2046,6 +2075,23 @@ class PackagingWorkflow:
         report.finished_at = _now()
         report._resume = None
         persist_run(report)                       # only the report is kept now; the saved context is dropped
+        log.info("[%s] %s", report.run_id, step.detail)
+
+    def abandon(self, report: RunReport, reviewer: str, note: str | None = None) -> None:
+        """A reviewer gives up on a `needs_review` run: it ends `held`; nothing is validated, packaged or claimed."""
+        step = self._step(report, "review")
+        report.review = {"reviewer": reviewer, "at": _now(), "abandoned": True, "note": note,
+                         "include": [], "exclude": [], "conflict_decisions": {}, "held": [], "overrides": []}
+        step.status = "warning"
+        step.detail = (f"abandoned by {reviewer}" + (f" ({note})" if note else "")
+                       + ": nothing was claimed or packaged and the ticket is unclaimed")
+        step.data = report.review
+        step.finished_at = _now()
+        report.state = "held"
+        report.http_status = status.HTTP_200_OK
+        report.finished_at = _now()
+        report._resume = None
+        persist_run(report)
         log.info("[%s] %s", report.run_id, step.detail)
 
     async def resume(self, report: RunReport, body: "ReviewRequest", plan: "ReviewPlan") -> RunReport:
@@ -3542,12 +3588,18 @@ def load_persisted_runs(limit: int = 200) -> int:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if PUBLIC_MODE and not WEBHOOK_TOKEN:
+        # Raising here makes uvicorn abort startup: never serve a public tunnel without a token.
+        raise RuntimeError("PUBLIC_MODE is on but JIRA_WEBHOOK_TOKEN is not set; refusing to start.")
     load_persisted_runs()
+    _init_console_config()                        # before the MCP servers start: it sets the Deployment MCP env
     if not WEBHOOK_TOKEN:
         log.warning(
-            "JIRA_WEBHOOK_TOKEN is not set: /webhook/jira accepts unauthenticated requests. "
+            "JIRA_WEBHOOK_TOKEN is not set: every route accepts unauthenticated requests. "
             "Set it (and send X-Webhook-Token) before exposing this server beyond localhost."
         )
+    elif PUBLIC_MODE:
+        log.info("PUBLIC_MODE: every route requires X-Webhook-Token; the OpenAPI docs are off")
     if AUTOSTART_MCP:
         log.info("Starting MCP servers: %s, %s", DEV_MCP, DEPLOY_MCP)
         results = await hub.start([DEV_MCP, DEPLOY_MCP])
@@ -3562,17 +3614,43 @@ async def lifespan(app: FastAPI):
         await hub.stop()
 
 
+# Declared as a security scheme, so the OpenAPI docs offer an "Authorize" box for the header.
+_TOKEN_HEADER = APIKeyHeader(
+    name="X-Webhook-Token", auto_error=False, description="The shared secret (JIRA_WEBHOOK_TOKEN)")
+
+
+async def require_token(provided: str | None = Security(_TOKEN_HEADER)) -> None:
+    """Applied to every route: X-Webhook-Token must equal JIRA_WEBHOOK_TOKEN (constant-time compare).
+
+    The same 401 for a missing and a wrong token, so a caller learns nothing about which it was. Without a
+    token configured the check is off (localhost use only; PUBLIC_MODE refuses to start in that case).
+    """
+    if WEBHOOK_TOKEN is None:
+        return
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str, and a header may carry any latin-1.
+    if provided is None or not secrets.compare_digest(provided.encode("utf-8"), WEBHOOK_TOKEN.encode("utf-8")):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or missing X-Webhook-Token")
+
+
 app = FastAPI(
     title="Appian Jira Deployment Orchestrator",
     description="Jira webhook -> dependency-expanded Appian packaging, driven over MCP.",
     version="2.0.0",
     lifespan=lifespan,
+    dependencies=[Depends(require_token)],          # every route, present and future
+    docs_url=None if PUBLIC_MODE else "/docs",
+    redoc_url=None if PUBLIC_MODE else "/redoc",
+    openapi_url=None if PUBLIC_MODE else "/openapi.json",
 )
 
 
-def _require_token(provided: str | None) -> None:
-    if WEBHOOK_TOKEN and provided != WEBHOOK_TOKEN:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or missing X-Webhook-Token")
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's 422, except that /config errors never echo the submitted values (they may hold an API key)."""
+    errors = exc.errors()
+    if request.url.path.startswith("/config"):
+        errors = [{k: v for k, v in e.items() if k not in ("input", "ctx")} for e in errors]
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": jsonable_encoder(errors)})
 
 
 @app.post(
@@ -3596,11 +3674,8 @@ async def jira_webhook(
         False,
         description="Pick and validate objects but create no package. Only read-only Dev MCP tools are called.",
     ),
-    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
 ):
     """Receive a Jira status-change event and package Appian objects when ready."""
-    _require_token(x_webhook_token)
-
     log.info(
         "Webhook: %s status=%r seeds=%d app=%s target=%s dry_run=%s",
         payload.ticket_id,
@@ -3776,11 +3851,8 @@ async def deploy_run(
     body: DeployRequest,
     request: Request,
     sync: bool = Query(False, description="Run the deploy inline and return its terminal status code"),
-    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
 ):
     """Promote a finished run's package from the source env to `target_env`."""
-    _require_token(x_webhook_token)
-
     report = store.get(run_id)
     if report is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No run {run_id!r}")
@@ -3804,6 +3876,10 @@ async def deploy_run(
             status.HTTP_409_CONFLICT,
             f"A deploy is already running for run {run_id!r}.",
         )
+    # ...and while a configuration change is restarting the Deployment MCP.
+    if _deploy_mcp_restarting:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "The deployment environments are being reconfigured; try again in a moment.")
 
     # Validate the target against what the Deployment MCP actually knows.
     try:
@@ -3826,7 +3902,8 @@ async def deploy_run(
             f"target_env {body.target_env!r} is the source environment; choose a different target.",
         )
 
-    log.info("[%s] deploy requested -> %s (sync=%s)", run_id, body.target_env, sync)
+    report.deploy_requested_by = body.requested_by
+    log.info("[%s] deploy requested -> %s by %s (sync=%s)", run_id, body.target_env, body.requested_by or "?", sync)
 
     if sync:
         try:
@@ -3904,10 +3981,8 @@ async def review_run(
     body: ReviewRequest,
     request: Request,
     sync: bool = Query(False, description="Continue the run inline and return its terminal status code"),
-    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
 ):
     """A person's decisions on a `needs_review` run (PICKER_MODE=v2): include, exclude and conflict decisions."""
-    _require_token(x_webhook_token)
     report = store.get(run_id)
     if report is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No run {run_id!r}")
@@ -3969,9 +4044,8 @@ class MarkShippedRequest(BaseModel):
 
 
 @app.post("/ledger/mark-shipped")
-async def mark_shipped(body: MarkShippedRequest, x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token")):
+async def mark_shipped(body: MarkShippedRequest):
     """Record objects as shipped at their CURRENT non-draft version, read live (for a manual deploy)."""
-    _require_token(x_webhook_token)
     app_uuid, app_name = await _resolve_app_param(body.app)
     inventory, issues = await load_app_inventory(workflow._dev, app_uuid)
     if issues:
@@ -4005,14 +4079,13 @@ async def mark_shipped(body: MarkShippedRequest, x_webhook_token: str | None = H
 async def release_ticket(
     ticket_id: str,
     app: str | None = Query(None, description="Limit to one application (uuid or name); default: every application"),
-    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
+    released_by: str | None = Query(None, max_length=200, description="Who asked (the console sends the Appian user)"),
 ):
     """Release this ticket's UNSHIPPED claims, so other tickets can ship those versions. Shipped claims stay."""
-    _require_token(x_webhook_token)
     app_uuid = (await _resolve_app_param(app))[0] if app else None
     released = get_ledger(readonly=False).release_ticket(app_uuid, ticket_id)
-    log.info("released %d claim(s) of %s", len(released), ticket_id)
-    return {"ticket_id": ticket_id, "app_uuid": app_uuid, "count": len(released), "released": [
+    log.info("released %d claim(s) of %s by %s", len(released), ticket_id, released_by or "?")
+    return {"ticket_id": ticket_id, "app_uuid": app_uuid, "released_by": released_by, "count": len(released), "released": [
         {"uuid": c.object_uuid, "name": c.name, "type": c.type, "token": c.token, "run_id": c.run_id} for c in released]}
 
 
@@ -4020,10 +4093,8 @@ async def release_ticket(
 async def ledger_view(
     app: str = Query(..., min_length=1, description="Application uuid or name"),
     env: str = Query(..., min_length=1, description="The environment whose shipped state to read"),
-    x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
 ):
     """What is pending, what is claimed and what has shipped. Read-only: it writes nothing, in Appian or the ledger."""
-    _require_token(x_webhook_token)
     token = _DRY_RUN.set(True)                        # only get*, list* and validate* tools can be called
     try:
         app_uuid, app_name = await _resolve_app_param(app)
@@ -4105,9 +4176,311 @@ async def mcp_tools(server: str = Query(DEV_MCP)):
 
 @app.post("/mcp/connect")
 async def mcp_connect():
-    """Start (or retry) the MCP servers without restarting the API."""
+    """Start (or retry) the MCP servers without restarting the API. A server that is connected is left alone."""
     results = await hub.start([DEV_MCP, DEPLOY_MCP])
     return {"results": {k: (v or "connected") for k, v in results.items()}, "status": hub.status()}
+
+
+# --------------------------------------------------------------------------- #
+# Release Console: configuration (user mapping, deployment environments)
+# --------------------------------------------------------------------------- #
+console_store = ConsoleConfigStore(CONSOLE_CONFIG_PATH)
+CONSOLE_CONFIG: ConsoleConfig = ConsoleConfig()
+_config_lock = asyncio.Lock()
+_deploy_mcp_restarting = False
+# The variables of the Deployment MCP env block (mcp.json) that the store replaces. Read once, at start-up,
+# from the untouched mcp.json values, so an environment deleted in the console stays deleted after a restart.
+_MCP_JSON_MANAGED_VARS: set[str] = set()
+
+
+def _apply_users(cfg: ConsoleConfig) -> None:
+    """New runs use this mapping at once: EvidenceConfig is replaced, never mutated (it is frozen)."""
+    global EVIDENCE_CONFIG
+    EVIDENCE_CONFIG = dc_replace(EVIDENCE_CONFIG, user_map=cfg.user_map(), jira_id_format=cfg.id_format)
+
+
+def _deploy_env_overrides(cfg: ConsoleConfig, previous: ConsoleConfig | None = None) -> dict[str, str | None]:
+    """What to change in the Deployment MCP env: drop every managed variable, then set the stored ones."""
+    drop = set(_MCP_JSON_MANAGED_VARS)
+    for old in (previous.environments if previous else {}):
+        drop.update(env_var_names(old))
+    overrides: dict[str, str | None] = {var: None for var in drop}
+    overrides.update(cfg.deploy_env())
+    return overrides
+
+
+def _init_console_config() -> None:
+    """Load (or, on first start, seed) the console config and apply it before the MCP servers start.
+
+    A broken config file stops the start-up with a clear error rather than silently losing the mapping.
+    """
+    global CONSOLE_CONFIG, _MCP_JSON_MANAGED_VARS
+    server = hub.config(DEPLOY_MCP)
+    mcp_env = dict(server.env) if server else {}
+    _MCP_JSON_MANAGED_VARS = managed_var_names(mcp_env)
+    try:
+        cfg, seeded = console_store.load_or_seed(os.environ, mcp_env)
+    except ConfigError as exc:
+        raise RuntimeError(f"Console config {CONSOLE_CONFIG_PATH} is invalid: {exc}") from None
+    CONSOLE_CONFIG = cfg
+    _apply_users(cfg)
+    if server is not None:
+        for var, value in _deploy_env_overrides(cfg).items():
+            if value is None:
+                server.env.pop(var, None)
+            else:
+                server.env[var] = value
+    log.info("Console config %s: %d user mapping(s) (%s), environments: %s",
+             "seeded" if seeded else "loaded", len(cfg.users), cfg.id_format, ", ".join(sorted(cfg.environments)) or "none")
+
+
+def _running_deploys() -> list[str]:
+    return [r.run_id for r in store.list(10_000) if r.deploy_state == "running"]
+
+
+async def _deploy_env_names() -> list[str] | None:
+    """The environments the Deployment MCP is serving now, or None when it is not connected."""
+    try:
+        return require_environment_names(await hub.call(DEPLOY_MCP, "list_environments", {}))
+    except (McpError, WorkflowError):
+        return None
+
+
+async def _config_view() -> dict[str, Any]:
+    names = await _deploy_env_names()
+    deploy = hub.status().get(DEPLOY_MCP, {"connected": False, "error": "not configured"})
+    return {**CONSOLE_CONFIG.redacted(source=SOURCE_ENV, default_target=TARGET_ENV, connected=names),
+            "deployment_server": {"name": DEPLOY_MCP, "connected": bool(deploy.get("connected")),
+                                  "error": deploy.get("error"), "environments": names or []}}
+
+
+async def _save_and_restart(new: ConsoleConfig, what: str) -> dict[str, Any]:
+    """Persist `new` and restart only the Deployment MCP with it. On a failed start the previous file and
+    process are put back and 502 is returned. Caller holds `_config_lock`."""
+    global CONSOLE_CONFIG, _deploy_mcp_restarting
+    running = _running_deploys()
+    if running:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"A deploy is running ({', '.join(running)}); change the environments when it has finished.")
+    previous = CONSOLE_CONFIG
+    console_store.save(new)
+    _deploy_mcp_restarting = True
+    try:
+        error = await hub.restart(DEPLOY_MCP, _deploy_env_overrides(new, previous))
+    finally:
+        _deploy_mcp_restarting = False
+    if error:
+        console_store.save(previous)              # the file matches the process that is running again
+        log.error("Console config: %s not applied; the Deployment MCP did not start with it: %s", what, error)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                            f"{what} was not applied: the Deployment MCP did not start with it ({error}). "
+                            "The previous environments are back in use.")
+    CONSOLE_CONFIG = new
+    log.info("Console config: %s; Deployment MCP restarted", what)
+    return await _config_view()
+
+
+class ConsoleUser(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    jira_id: str = Field(..., min_length=1, max_length=255)
+    appian_user: str = Field(..., min_length=1, max_length=255)
+
+
+class UsersUpdate(BaseModel):
+    """Body for PUT /config/users: the whole mapping (it replaces the stored one)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_format: str | None = Field(default=None, description="account_id, email or display_name; default: unchanged")
+    users: list[ConsoleUser] = Field(default_factory=list)
+    changed_by: str | None = Field(default=None, max_length=200)
+
+
+class EnvironmentUpdate(BaseModel):
+    """Body for PUT /config/environments/{name}. Omit `api_key` (or send it empty) to keep the stored key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(..., min_length=1, max_length=255)
+    api_key: str | None = Field(default=None, max_length=4096, repr=False)
+    api_version: str | None = Field(default=None, description="v1, v2 or v3; default: unchanged, or v2 when new")
+    changed_by: str | None = Field(default=None, max_length=200)
+
+
+@app.get("/config")
+async def get_config():
+    """Users, environments (never their keys: only `key_set`), the source and the default target."""
+    return await _config_view()
+
+
+@app.put("/config/users")
+async def put_users(body: UsersUpdate):
+    """Replace the Jira-to-Appian user mapping. New runs use it at once; no restart."""
+    global CONSOLE_CONFIG
+    async with _config_lock:
+        try:
+            fmt, users = ConsoleConfig.check_users(
+                body.id_format or CONSOLE_CONFIG.id_format, ((u.jira_id, u.appian_user) for u in body.users))
+        except ConfigError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        new = ConsoleConfig(id_format=fmt, users=users, environments=CONSOLE_CONFIG.environments)
+        console_store.save(new)
+        CONSOLE_CONFIG = new
+        _apply_users(new)
+    log.info("Console config: user mapping replaced by %s (%d user(s), %s)", body.changed_by or "?", len(users), fmt)
+    return await _config_view()
+
+
+@app.put("/config/environments/{name}")
+async def put_environment(name: str, body: EnvironmentUpdate):
+    """Add or edit a deployment environment, then restart only the Deployment MCP with it."""
+    try:
+        env_name = check_env_name(name)
+        domain = normalize_env_domain(body.domain)
+    except ConfigError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+    async with _config_lock:
+        current = CONSOLE_CONFIG.environments.get(env_name)
+        key = (body.api_key or "").strip() or (current.api_key if current else "")
+        if not key:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"a new environment ({env_name!r}) needs an api_key")
+        try:
+            version = check_api_version(body.api_version or (current.api_version if current else None))
+        except ConfigError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        envs = dict(CONSOLE_CONFIG.environments)
+        envs[env_name] = Environment(domain=domain, api_key=key, api_version=version)
+        new = ConsoleConfig(id_format=CONSOLE_CONFIG.id_format, users=CONSOLE_CONFIG.users, environments=envs)
+        what = (f"environment {env_name!r} {'updated' if current else 'added'} by {body.changed_by or '?'}"
+                + (" (new API key)" if (body.api_key or "").strip() else ""))
+        return await _save_and_restart(new, what)
+
+
+@app.delete("/config/environments/{name}")
+async def delete_environment(name: str, changed_by: str | None = Query(None, max_length=200)):
+    """Remove a deployment environment (never the source or the default target), then restart the Deployment MCP."""
+    env_name = name.strip().lower()
+    if env_name.casefold() in {SOURCE_ENV.casefold(), TARGET_ENV.casefold()}:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"{env_name!r} is the {'source' if env_name.casefold() == SOURCE_ENV.casefold() else 'default target'}"
+                            " environment and cannot be deleted")
+    async with _config_lock:
+        if env_name not in CONSOLE_CONFIG.environments:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"No environment {env_name!r}")
+        envs = {n: e for n, e in CONSOLE_CONFIG.environments.items() if n != env_name}
+        new = ConsoleConfig(id_format=CONSOLE_CONFIG.id_format, users=CONSOLE_CONFIG.users, environments=envs)
+        return await _save_and_restart(new, f"environment {env_name!r} deleted by {changed_by or '?'}")
+
+
+@app.post("/config/apply")
+async def apply_config():
+    """Restart the Deployment MCP with the stored environments (e.g. after it failed) and return what it serves."""
+    async with _config_lock:
+        return await _save_and_restart(CONSOLE_CONFIG, "stored environments re-applied")
+
+
+# --------------------------------------------------------------------------- #
+# Release Console: slim reads and the remaining actions
+# --------------------------------------------------------------------------- #
+@app.get("/console/health")
+async def console_health():
+    """/healthz for the console: always 200 (Appian integrations treat 503 as a failed call), same facts."""
+    mcp_status = hub.status()
+    dev = mcp_status.get(DEV_MCP, {})
+    deploy = mcp_status.get(DEPLOY_MCP, {})
+    return {
+        "status": "ok" if dev.get("connected") else "degraded",
+        "dev_server": {"name": DEV_MCP, "connected": bool(dev.get("connected")), "error": dev.get("error"),
+                       "tool_count": int(dev.get("toolCount") or 0)},
+        "deployment_server": {"name": DEPLOY_MCP, "connected": bool(deploy.get("connected")), "error": deploy.get("error"),
+                              "tool_count": int(deploy.get("toolCount") or 0)},
+        "picker_mode": picker_mode(),
+        "running_deploys": len(_running_deploys()),
+        "public_mode": PUBLIC_MODE,
+        "time": _now(),
+    }
+
+
+@app.get("/console/runs")
+async def console_runs(
+    limit: int = Query(50, ge=1, le=200),
+    state: str | None = Query(None, max_length=40, description="Only runs in this state"),
+):
+    """The Runs page: one slim row per run, newest first."""
+    picked = [r for r in store.list(200) if not state or r.state == state][:limit]
+    # Read the attributes directly: a full model_dump of every run on each auto-refresh would be megabytes.
+    rows = [slim_summary({f: getattr(r, f) for f in _SUMMARY_FIELDS}) for r in picked]
+    return {"count": len(rows), "runs": rows}
+
+
+_SUMMARY_FIELDS = (
+    "run_id", "ticket_id", "state", "deploy_state", "application_name", "application_uuid", "package_name",
+    "package_uuid", "target_env", "deploy_target_env", "proposal", "review", "selected", "dry_run", "started_at",
+    "finished_at", "deploy_finished_at", "error", "error_code",
+)
+
+
+@app.get("/console/runs/{run_id}")
+async def console_run(run_id: str):
+    """The Run detail page: steps, objects by tier with reasons and flags, the package, deploy and drift (< 30 KB)."""
+    report = store.get(run_id)
+    if report is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No run {run_id!r}")
+    return slim_detail(report.model_dump(mode="json"))
+
+
+class AbandonRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reviewer: str = Field(..., min_length=1, max_length=200)
+    note: str | None = Field(default=None, max_length=500)
+
+
+@app.post("/runs/{run_id}/abandon")
+async def abandon_run(run_id: str, body: AbandonRequest):
+    """Give up on a run waiting for review: it ends `held`, with nothing created or claimed."""
+    report = store.get(run_id)
+    if report is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No run {run_id!r}")
+    if report.state != "needs_review":
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"Run {run_id!r} is {report.state!r}; only a run waiting for review can be abandoned.")
+    workflow.abandon(report, body.reviewer, body.note)
+    return {"action": "abandoned", "run": slim_summary(report.model_dump(mode="json"))}
+
+
+class BaselineRequest(BaseModel):
+    """Body for POST /ledger/baseline: "everything saved before `baseline_at` is on `env`"."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    app: str = Field(..., min_length=1)
+    env: str = Field(..., min_length=1, max_length=120)
+    baseline_at: str = Field(..., min_length=10, max_length=40, description="ISO time with a zone, e.g. 2026-12-01T18:58:00Z")
+    set_by: str | None = Field(default=None, max_length=200)
+
+
+@app.post("/ledger/baseline")
+async def set_baseline(body: BaselineRequest):
+    """Reset the baseline of one application and environment in the ledger (it wins over PICKER_BASELINE_ISO)."""
+    try:
+        when = datetime.fromisoformat(body.baseline_at.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"baseline_at {body.baseline_at!r} is not an ISO time") from None
+    if when.tzinfo is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "baseline_at needs a time zone (add Z for UTC or +05:30 for IST)")
+    if when > datetime.now(timezone.utc):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "baseline_at is in the future")
+    app_uuid, app_name = await _resolve_app_param(body.app)
+    ledger = get_ledger(readonly=False)
+    previous = ledger.get_baseline(app_uuid, body.env)
+    ledger.set_baseline(app_uuid, body.env, when.astimezone(timezone.utc), set_by=body.set_by or "console")
+    log.info("baseline of %s / %s set to %s by %s", app_name or app_uuid, body.env, when.isoformat(), body.set_by or "?")
+    return {"app_uuid": app_uuid, "app_name": app_name, "env": body.env,
+            "baseline_at": when.astimezone(timezone.utc).isoformat(),
+            "previous": previous.isoformat() if previous else None, "set_by": body.set_by or "console"}
 
 
 if __name__ == "__main__":

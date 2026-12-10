@@ -19,6 +19,14 @@ uv.lock
 .kiro/settings/
 *.env
 .env
+*.env.bak
+
+# The Appian skill (copied in from the Dev MCP bundle; licensed separately, machine specific)
+.kiro/skills/
+
+# Local Dev MCP bundle copy and tunnel binaries/config
+appian-dev-mcp-server-bundle-*/
+tools/
 
 # Logs and scratch output
 *.log

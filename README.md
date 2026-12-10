@@ -328,8 +328,10 @@ Uvicorn running on http://127.0.0.1:8000
 ### 2. Start the mock Jira board (a second terminal)
 
 ```powershell
-uv run uvicorn mock_jira_app:app --port 8500 --loop asyncio
+uv run --env-file .env uvicorn mock_jira_app:app --port 8500 --loop asyncio
 ```
+
+`--env-file .env` hands the board `JIRA_WEBHOOK_TOKEN` (the board does not read `.env` itself). Without it, every call to an orchestrator that has a token set answers 401.
 
 Then open **http://127.0.0.1:8500**.
 
@@ -369,7 +371,8 @@ All optional, set as environment variables before starting the orchestrator:
 | `APPIAN_DEFAULT_APP_UUID` | Project Tracker | App used when a ticket names none |
 | `PACKAGE_NAME_TEMPLATE` | `{ticket_id} Auto Package` | Also accepts `{summary}`, `{target_env}`, `{date}` |
 | `FAIL_ON_VALIDATION_ERRORS` | `true` | Refuse to package objects with validation errors |
-| `JIRA_WEBHOOK_TOKEN` | unset | Shared secret; sent as `X-Webhook-Token` |
+| `JIRA_WEBHOOK_TOKEN` | unset | Shared secret. Once set, **every** route (including `/healthz`, `/runs` and `/environments`) answers 401 unless the request sends it as `X-Webhook-Token` |
+| `PUBLIC_MODE` | `false` | Set when the orchestrator is reachable from outside the machine (a tunnel): refuses to start without `JIRA_WEBHOOK_TOKEN` and turns off `/docs`, `/redoc` and `/openapi.json` |
 | `DEV_MCP_SERVER` | `appian-devmcp` | Name of the dev MCP server in `mcp.json` |
 | `DEPLOY_MCP_SERVER` | `appian-deployment` | Name of the deployment MCP server in `mcp.json` |
 | `DEPLOY_SOURCE_ENV` | `source` | Deployment MCP environment to export **from** |
@@ -387,7 +390,7 @@ The mock board reads two of its own:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ORCHESTRATOR_URL` | `http://127.0.0.1:8000` | Where the orchestrator is listening |
-| `JIRA_WEBHOOK_TOKEN` | unset | Sent with the webhook if the orchestrator requires it |
+| `JIRA_WEBHOOK_TOKEN` | unset | Sent as `X-Webhook-Token` on every call to the orchestrator |
 | `IN_PROGRESS_STATUS` | `in progress` | The column that fires the In Progress event (must match the orchestrator) |
 
 The board's ticket form has an optional **Assignee**, sent as `metadata.assignee`
@@ -403,10 +406,71 @@ fires the In Progress event.
 - `GET /environments` — the deployment environments the Deployment MCP is configured for (powers the board's target picker)
 - `GET /healthz` — MCP connection status (includes a non-gating `deploymentServer` summary)
 - `GET /mcp/tools?server=appian-devmcp` — what a server exposes
-- `POST /mcp/connect` — retry MCP startup without restarting
+- `POST /mcp/connect` — retry MCP startup without restarting (a connected server is left alone)
+
+Release Console routes (all need `X-Webhook-Token` like every other route):
+
+- `GET /console/health` — `/healthz` that always answers 200 (Appian treats 503 as a failed call)
+- `GET /console/runs?limit=&state=` and `GET /console/runs/{run_id}` — slim run list and detail for Appian: fixed keys, no `signals` or evidence, detail trimmed to under 30 KB (a 59 KB run report becomes about 5 KB)
+- `POST /runs/{run_id}/abandon` `{reviewer, note?}` — a `needs_review` run ends `held`, nothing created or claimed
+- `POST /ledger/baseline` `{app, env, baseline_at, set_by?}` — reset the baseline (ISO time with a zone)
+- `GET /config`, `PUT /config/users`, `PUT` and `DELETE /config/environments/{name}`, `POST /config/apply` — see [Console configuration](#console-configuration)
+- `POST /runs/{id}/deploy` also accepts `requested_by`, and `POST /tickets/{id}/release` accepts `?released_by=`; both are logged
+
+## Console configuration
+
+The orchestrator owns the Jira-to-Appian user mapping and the deployment environments, in
+`state/console_config.json` (git-ignored). On the first start it is seeded from `JIRA_TO_APPIAN_USERS`,
+`JIRA_USER_ID_FORMAT` and the `APPIAN_<ENV>_DOMAIN` / `_API_KEY` / `_API_VERSION` variables of the
+Deployment MCP entry in `mcp.json`. **From then on the file wins** over those settings: edit it through the
+routes below (or the console's Settings page), not in `.env` or `mcp.json`.
+
+- `PUT /config/users` `{id_format?, users: [{jira_id, appian_user}]}` replaces the mapping; new runs use it at once.
+- `PUT /config/environments/{name}` `{domain, api_key?, api_version?}` adds or edits one, then restarts **only** the
+  Deployment MCP. Omit `api_key` (or send it empty) to keep the stored key. A pasted URL is reduced to its host.
+- `DELETE /config/environments/{name}` removes one; the source (`DEPLOY_SOURCE_ENV`) and default target
+  (`DEPLOY_TARGET_ENV`) cannot be deleted.
+- `POST /config/apply` restarts the Deployment MCP with the stored environments.
+- Changes that restart the Deployment MCP are refused (409) while a deploy is running. If the Deployment MCP does
+  not start with the new settings, the previous file and process are put back and the call answers 502.
+- **API keys are write-only.** No response contains them (`GET /config` shows `key_set` only), they are never
+  logged, and validation errors on `/config` never echo the submitted values. They are stored in plain text in
+  `state/console_config.json`, which is why that folder must stay private and out of git.
+
+`CONSOLE_CONFIG_PATH` moves the file. Environments that use an OAuth token or the keychain instead of an API key
+are not imported; they keep working from `mcp.json`, but the console cannot edit them.
+
+## Tunnel
+
+Appian Cloud has to reach the orchestrator on this laptop, so it goes through a public HTTPS tunnel. Before
+opening one, set `JIRA_WEBHOOK_TOKEN` and `PUBLIC_MODE=true` in `.env` and start the orchestrator;
+`scripts/start_tunnel.ps1` refuses to run unless `GET /healthz` answers 401 without the token.
+
+```powershell
+# ngrok (recommended; connects out on port 443; free static domain = the URL never changes)
+#   one-time: sign up at ngrok.com, claim the free domain, then:  tools\ngrok.exe config add-authtoken <token>
+.\scripts\start_tunnel.ps1 -Provider ngrok -Domain <name>.ngrok-free.app
+
+# Cloudflare quick tunnel (no account; random URL on every start; needs outbound port 7844)
+.\scripts\start_tunnel.ps1
+
+# Cloudflare named tunnel (fixed hostname on your own domain)
+$env:CLOUDFLARE_TUNNEL_TOKEN = '<token>'; .\scripts\start_tunnel.ps1 -Provider cloudflare-named -Domain console.example.com
+```
+
+The binaries go in `tools\` (git-ignored): `cloudflared.exe` from Cloudflare's GitHub releases, `ngrok.exe` from
+ngrok.com. The public URL is written to `state\tunnel_url.txt`; it is the base URL of the `RC_Orchestrator`
+connected system in Appian. Some networks block Cloudflare's port 7844 (the public URL then answers HTTP 530);
+use ngrok there. Every provider terminates TLS at its edge and can see the `X-Webhook-Token` header: rotate the
+token if you stop trusting one.
+
+Check from outside: `curl https://<url>/healthz` must answer 401, and `/docs` 404 (off in `PUBLIC_MODE`). To check
+the token path without typing it, start the board against the tunnel:
+`$env:ORCHESTRATOR_URL = 'https://<url>'; uv run --env-file .env uvicorn mock_jira_app:app --port 8500 --loop asyncio`,
+then open `http://127.0.0.1:8500/api/health`.
 
 ## Notes
 
-- **Unauthenticated by default.** `JIRA_WEBHOOK_TOKEN` is unset, so any local caller can trigger a run. Set it before exposing the orchestrator beyond localhost.
+- **Token on every route.** With `JIRA_WEBHOOK_TOKEN` set, every route needs `X-Webhook-Token` (compared in constant time; a missing and a wrong token get the same 401). Without it the orchestrator is open to any local caller and logs a warning; set `PUBLIC_MODE=true` before exposing it beyond localhost so it cannot start that way. The OpenAPI docs are the one unprotected path, which is why `PUBLIC_MODE` turns them off. Locally, use the **Authorize** button in `/docs` to send the header.
 - **State is mostly in memory.** Tickets on the board are lost on restart. The orchestrator's run history is kept in memory too, except that real runs are also saved in the picker ledger: after a restart the newest 200 come back, and a run waiting for review (`needs_review`) can still be reviewed. A run that was in progress comes back `failed` (`interrupted_by_restart`). Only runs made with `PICKER_MODE=v2` are saved (off and shadow modes write to the ledger exactly as before), and dry runs are never saved.
 - **Packaging and deployment are separate.** Each triggered run creates a real package in the source Appian application (use `?dry_run=true` to iterate on object picking without creating one). Deployment to a target environment is a **manual, on-demand** action (the Deploy button on the board, or `POST /runs/{run_id}/deploy`) — see [Deployment](#deployment).

@@ -8,7 +8,8 @@ description: Context, decisions, working rules, API contract and Appian gotchas 
 
 The task list is in `.kiro/specs/release-console/tasks.md`. Read this file first, then follow the tasks in order.
 
-Status: Task 1 is done. Checkpoint commit `b3a3b7b` is on `feature/deployment-mcp` and the working branch `feature/release-console` was created from it.
+Status: Tasks 1, 2, 5, 6, 7 and 8 are done; Task 3 has its script and README but is blocked on a reachable tunnel (this network blocks Cloudflare's port 7844; use ngrok, which needs the user's free account). New modules: `console_config.py` (store, seeding, redaction), `console_views.py` (slim views). The console config file `state/console_config.json` now wins over `JIRA_TO_APPIAN_USERS` and the mcp.json Deployment env block. On this machine the Dev MCP entry is named `appian-devmcp` (`.env` updated), the Appian skill was copied from `C:\Users\revankumar.k\hackathon_server\skills\appian`, and `tools/` holds `cloudflared.exe` and `ngrok.exe`.
+Earlier: Checkpoint commit `b3a3b7b` is on `feature/deployment-mcp` and the working branch `feature/release-console` was created from it. Task 2: one `require_token` dependency on the whole app (every route, 401 without `X-Webhook-Token`), `PUBLIC_MODE`, token generated into `.env`; `mock_jira_app.py` got one change only (the `/healthz` and `/environments` proxies now send the token too).
 
 ## Working rules (apply to every task)
 
@@ -21,7 +22,12 @@ Status: Task 1 is done. Checkpoint commit `b3a3b7b` is on `feature/deployment-mc
 - **Appian objects:** the Appian skill at `.kiro/skills/appian` is mandatory before any Appian MCP tool that creates or changes objects. Validate SAIL (`validateExpression`, `validateDesignObject`, `testRule`, `testInterface`) before saving.
 - **Restarting servers on Windows PowerShell:**
   - Orchestrator: `uv run uvicorn appian_webhook_server:app --port 8000 --loop asyncio` (about 20 s to connect both MCP servers).
-  - Board: `uv run uvicorn mock_jira_app:app --port 8500 --loop asyncio`.
+  - Board: `uv run --env-file .env uvicorn mock_jira_app:app --port 8500 --loop asyncio` (the board does not read `.env` itself; without `--env-file` it sends no token and gets 401).
+  - Stopping a `control_pwsh_process` terminal does not stop uvicorn: also stop the port's PID and its parent as below.
+  - Long `Test-NetConnection` probes block the shared shell for minutes: use a `TcpClient` with a short `Wait()` in a background terminal. Background terminals' output can lag or show the wrong command; for multi-step checks write results to a file under `state/` and read it, then delete it.
+  - Local smoke tests of routes without the token: start the orchestrator with `$env:JIRA_WEBHOOK_TOKEN = ' '; $env:PUBLIC_MODE = 'false'` (a blank token counts as unset; real env wins over `.env`). Only with no tunnel running.
+  - Never read the token into a shell variable or a command line (the IDE blocks it). Check auth by looking for 401 without the token, and use the board's `/api/health` and `/api/environments` (port 8500) to confirm the token path works.
+  - In Windows PowerShell `sc` is an alias for `Set-Content` (it blocks the shell waiting for input; send empty commands to clear it). Do not name helpers `sc`, `gc`, `ls` etc.
   - To stop one: find the PID with `Get-NetTCPConnection -LocalPort <port> -State Listen`, stop it and its parent `uv.exe`, wait until the port is free, then start the new one. Never stop and start in parallel tool calls. Then check `GET /healthz`.
   - PowerShell traps: a comma binds tighter than `+`; `Set-Content -Encoding utf8` adds a BOM; git writes progress to stderr, which PowerShell reports as an error even on success. For inline Python, write a temp script and delete it.
 

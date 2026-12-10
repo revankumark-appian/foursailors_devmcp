@@ -29,7 +29,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 try:  # `StdioServerParameters` is re-exported from the package root.
     from mcp import ClientSession, StdioServerParameters
@@ -485,6 +485,13 @@ class McpHub:
             if config.disabled:
                 results[name] = f"Server {name!r} is disabled in mcp.json"
                 return
+            existing = self._servers.get(name)
+            if existing is not None and existing.connected:
+                results[name] = None                 # already up: a retry leaves it alone (use restart())
+                return
+            old = self._servers.pop(name, None)     # a dead one: stop its child first, never orphan it
+            if old is not None:
+                await old.stop()
             server = ManagedMcpServer(config)
             try:
                 await server.start()
@@ -505,6 +512,45 @@ class McpHub:
     async def stop(self) -> None:
         await asyncio.gather(*(s.stop() for s in self._servers.values()), return_exceptions=True)
         self._servers.clear()
+
+    def config(self, name: str) -> ServerConfig | None:
+        """The server's declared config (holds secrets in `env`: never log or return it)."""
+        return self._configs.get(name)
+
+    async def restart(
+        self, name: str, env_overrides: Mapping[str, str | None] | None = None, *, rollback: bool = True
+    ) -> str | None:
+        """Stop one server and start it again, with `env_overrides` merged into its env (None removes a key).
+
+        The other servers keep running. Returns None on success or the start error. On failure with
+        `rollback` (the default) the previous env is put back and the server is started again with it, so
+        a bad change does not leave the server down; the returned error still reports the failure.
+        """
+        config = self._configs.get(name)
+        if config is None:
+            return f"No MCP server named {name!r} in mcp.json (have: {', '.join(self.available) or 'none'})"
+        previous_env = dict(config.env)
+        new_env = dict(previous_env)
+        for key, value in (env_overrides or {}).items():
+            if value is None:
+                new_env.pop(key, None)
+            else:
+                new_env[key] = str(value)
+
+        async def _swap(env: dict[str, str]) -> str | None:
+            old = self._servers.pop(name, None)
+            if old is not None:
+                await old.stop()
+            config.env = env
+            return (await self.start([name])).get(name)
+
+        error = await _swap(new_env)
+        if error and rollback and new_env != previous_env:
+            log.warning("MCP server %r did not start with the new settings; restoring the previous ones", name)
+            restore_error = await _swap(previous_env)
+            if restore_error:
+                error += f" (and restoring the previous settings failed too: {restore_error})"
+        return error
 
     def get(self, name: str) -> ManagedMcpServer:
         server = self._servers.get(name)

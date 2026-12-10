@@ -587,8 +587,9 @@ async def get_config():
 @app.get("/api/health")
 async def get_health():
     """Report whether the orchestrator is up, so the board can show it."""
+    headers = {"X-Webhook-Token": WEBHOOK_TOKEN} if WEBHOOK_TOKEN else {}
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=6.0, headers=headers) as client:
             data = (await client.get(f"{ORCHESTRATOR_URL}/healthz")).json()
     except httpx.HTTPError as exc:
         return {"reachable": False, "detail": str(exc)}
@@ -602,8 +603,9 @@ async def get_health():
 @app.get("/api/environments")
 async def get_environments():
     """Proxy the orchestrator's deployment environments for the target picker."""
+    headers = {"X-Webhook-Token": WEBHOOK_TOKEN} if WEBHOOK_TOKEN else {}
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
             data = (await client.get(f"{ORCHESTRATOR_URL}/environments")).json()
     except httpx.HTTPError as exc:
         return {"environments": [], "available": False, "detail": str(exc)}
