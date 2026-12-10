@@ -75,7 +75,8 @@ def test_environments_endpoint(client):
     assert resp.status_code == 200
     body = resp.json()
     assert body["available"] is True
-    assert body["environments"] == ["source", "target"]
+    # The source environment is never a valid deploy target, so the picker hides it.
+    assert body["environments"] == ["target"]
 
 
 def test_healthz_reports_deployment_server(client, monkeypatch):

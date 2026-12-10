@@ -40,6 +40,9 @@ log = logging.getLogger("mock-jira")
 
 ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "http://127.0.0.1:8000").rstrip("/")
 WEBHOOK_TOKEN = os.getenv("JIRA_WEBHOOK_TOKEN")  # sent if the orchestrator requires one
+# Default Target env for new tickets: the environment deploys go to, so a ticket's shipped history matches
+# what was deployed. Same variable as the orchestrator's DEPLOY_TARGET_ENV.
+DEFAULT_TARGET_ENV = os.getenv("DEPLOY_TARGET_ENV", "target")
 PAYLOAD_FILE = Path(__file__).with_name("jira_payloads.json")
 
 TRIGGER_STATUS = "ready for test"
@@ -108,7 +111,7 @@ class TicketCreate(BaseModel):
     # Optional: leave empty and the orchestrator infers the objects from the
     # summary and comments, which is how most real tickets arrive.
     objects: list[str] = Field(default_factory=list, description="Seed objects; empty = infer")
-    target_env: str = Field(default="default", min_length=1)
+    target_env: str = Field(default=DEFAULT_TARGET_ENV, min_length=1)
     comments: list[str] = Field(default_factory=list)
     expand_dependencies: bool = True
     expansion_depth: int = Field(default=1, ge=0, le=5)
@@ -162,6 +165,47 @@ class DeployTrigger(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_env: str = Field(..., min_length=1, max_length=120)
+    # Objects saved after packaging that may ship anyway (the orchestrator's drift check).
+    accept_drift: list[str] = Field(default_factory=list)
+
+
+class MarkShipped(BaseModel):
+    """This ticket's package reached `env` some other way (a manual deploy): record it in the ledger."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    env: str = Field(..., min_length=1, max_length=120)
+
+
+class CommentAdd(BaseModel):
+    """A comment added to an existing ticket. It is read the next time the ticket is packaged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(..., min_length=1, max_length=2000)
+
+    @field_validator("text")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("a comment cannot be blank")
+        return value
+
+
+class ReviewSubmit(BaseModel):
+    """A reviewer's decisions on a `needs_review` run, forwarded to the orchestrator unchanged.
+
+    `include` adds objects (review or excluded ones), `exclude` drops candidates (auto or review ones), and
+    `conflict_decisions` gives each conflicting object bundle, override or hold.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    reviewer: str = Field(..., min_length=1, max_length=200)
+    include: list[str] = Field(default_factory=list)
+    exclude: list[str] = Field(default_factory=list)
+    conflict_decisions: dict[str, Literal["bundle", "hold", "override"]] = Field(default_factory=dict)
 
 
 class DeployResult(BaseModel):
@@ -187,6 +231,12 @@ class RunResult(BaseModel):
     http_status: int | None = None
     run_id: str | None = None
     proposal_counts: dict[str, int] | None = None
+    # The full v2 proposal (auto, review, excluded, conflicts), so the board can show every object with its
+    # reasons and let a person include or exclude it.
+    proposal: dict[str, Any] | None = None
+    # Why the last review submission was refused (the run is still waiting for review), and what was decided.
+    review_error: str | None = None
+    review: dict[str, Any] | None = None
     package_name: str | None = None
     package_uuid: str | None = None
     selected: list[dict[str, Any]] = Field(default_factory=list)
@@ -356,18 +406,26 @@ async def fire_webhook(ticket: Ticket) -> None:
         body = resp.json()
     except ValueError:
         body = {"error": resp.text[:500]}
+    _apply_run_response(ticket, resp.status_code, body)
 
+
+def _apply_run_response(ticket: Ticket, status_code: int, body: dict[str, Any]) -> None:
+    """Record an orchestrator run (from the webhook or a review) on the ticket's card."""
     run = body.get("run") or {}
-    ticket.run.http_status = resp.status_code
-    ticket.run.run_id = run.get("run_id")
+    ticket.run.http_status = status_code
+    ticket.run.run_id = run.get("run_id") or ticket.run.run_id
     ticket.run.selected = run.get("selected") or []
     ticket.run.steps = run.get("steps") or []
     ticket.run.unresolved = run.get("unresolved") or []
     ticket.run.package_name = run.get("package_name")
     ticket.run.package_uuid = run.get("package_uuid")
+    ticket.run.proposal = run.get("proposal") or ticket.run.proposal
+    ticket.run.proposal_counts = (ticket.run.proposal or {}).get("counts")
+    ticket.run.review = run.get("review") or ticket.run.review
+    ticket.run.review_error = None
     ticket.run.finished_at = datetime.now(timezone.utc).isoformat()
 
-    if resp.status_code == 200 and run.get("state") == "succeeded":
+    if status_code == 200 and run.get("state") == "succeeded":
         ticket.run.state = "succeeded"
         log.info(
             "%s packaged as %s with %d object(s)",
@@ -375,20 +433,66 @@ async def fire_webhook(ticket: Ticket) -> None:
             ticket.run.package_name,
             len(ticket.run.selected),
         )
-    elif resp.status_code == 200 and run.get("state") in ("needs_review", "held"):
-        # Not a failure: the orchestrator is waiting for a person (POST /runs/{run_id}/review) or was told to hold.
+    elif status_code == 200 and run.get("state") in ("needs_review", "held"):
+        # Not a failure: the orchestrator is waiting for a person (the Review button) or was told to hold.
         ticket.run.state = run["state"]
-        ticket.run.proposal_counts = (run.get("proposal") or {}).get("counts")
         log.info("%s is %s (%s)", ticket.ticket_id, ticket.run.state, ticket.run.proposal_counts)
     else:
         ticket.run.state = "failed"
         ticket.run.error_code = body.get("error_code") or run.get("error_code") or "error"
-        ticket.run.error = body.get("error") or run.get("error") or f"HTTP {resp.status_code}"
+        ticket.run.error = body.get("error") or run.get("error") or f"HTTP {status_code}"
         log.warning("%s failed: [%s] %s", ticket.ticket_id, ticket.run.error_code, ticket.run.error)
 
 
-async def fire_deploy(ticket: Ticket, target_env: str) -> None:
-    """Ask the orchestrator to deploy this ticket's packaged run to target_env."""
+async def fire_review(ticket: Ticket, decision: ReviewSubmit) -> None:
+    """Send a reviewer's decisions to the orchestrator and record what the run did next.
+
+    A refused review (422: an undecided conflict, an unknown object...) leaves the run waiting for review,
+    with the reason shown in the review panel, so the person can fix it and submit again.
+    """
+    run_id = ticket.run.run_id
+    ticket.run.state = "sending"
+    ticket.run.review_error = None
+    headers = {"X-Webhook-Token": WEBHOOK_TOKEN} if WEBHOOK_TOKEN else {}
+    log.info("%s review by %s: include=%d exclude=%d decisions=%d", ticket.ticket_id, decision.reviewer,
+             len(decision.include), len(decision.exclude), len(decision.conflict_decisions))
+    try:
+        async with httpx.AsyncClient(timeout=600.0, headers=headers) as client:
+            resp = await client.post(
+                f"{ORCHESTRATOR_URL}/runs/{run_id}/review",
+                json=decision.model_dump(),
+                params={"sync": "true"},
+            )
+    except httpx.HTTPError as exc:
+        ticket.run.state = "needs_review"
+        ticket.run.review_error = f"Could not reach the orchestrator: {exc}"
+        log.error("%s review failed: %s", ticket.ticket_id, exc)
+        return
+
+    try:
+        body = resp.json()
+    except ValueError:
+        body = {"error": resp.text[:500]}
+
+    if body.get("action") == "rejected" or (resp.status_code in (404, 409, 422) and not body.get("run")):
+        # Nothing changed in the orchestrator: still waiting for review (a 409 means it no longer is).
+        ticket.run.state = "needs_review" if resp.status_code != 409 else "failed"
+        message = body.get("error") or body.get("detail") or f"HTTP {resp.status_code}"
+        ticket.run.review_error = message
+        if resp.status_code == 409:
+            ticket.run.error_code = "not_waiting_for_review"
+            ticket.run.error = message
+        log.warning("%s review refused: %s", ticket.ticket_id, message)
+        return
+    _apply_run_response(ticket, resp.status_code, body)
+
+
+async def fire_deploy(ticket: Ticket, target_env: str, accept_drift: list[str] | None = None) -> None:
+    """Ask the orchestrator to deploy this ticket's packaged run to target_env.
+
+    `accept_drift` names objects saved after packaging that may ship anyway; without it the orchestrator
+    withholds such a deploy as needs_attention.
+    """
     run_id = ticket.run.run_id
     ticket.run.deploy = DeployResult(
         state="deploying", target_env=target_env,
@@ -399,9 +503,12 @@ async def fire_deploy(ticket: Ticket, target_env: str) -> None:
 
     try:
         async with httpx.AsyncClient(timeout=600.0, headers=headers) as client:
+            body_out: dict[str, Any] = {"target_env": target_env}
+            if accept_drift:
+                body_out["accept_drift"] = list(accept_drift)
             resp = await client.post(
                 f"{ORCHESTRATOR_URL}/runs/{run_id}/deploy",
-                json={"target_env": target_env},
+                json=body_out,
                 params={"sync": "true"},
             )
     except httpx.HTTPError as exc:
@@ -473,6 +580,7 @@ async def get_config():
         "orchestratorUrl": ORCHESTRATOR_URL,
         "catalog": CATALOG,
         "ticketPattern": TICKET_PATTERN,
+        "defaultTargetEnv": DEFAULT_TARGET_ENV,
     }
 
 
@@ -570,6 +678,31 @@ async def retry_ticket(ticket_id: str) -> Ticket:
     return ticket
 
 
+@app.post("/api/tickets/{ticket_id}/comments")
+async def add_comment(ticket_id: str, comment: CommentAdd) -> Ticket:
+    """Add a comment to an existing ticket.
+
+    Comments are read when the ticket is packaged, so a new comment takes effect on the next run: move the
+    card back into Ready for Test, or use Re-run.
+    """
+    ticket = store.get(ticket_id)
+    ticket.comments.append(comment.text)
+    log.info("%s: comment added (%d total)", ticket.ticket_id, len(ticket.comments))
+    return ticket
+
+
+@app.post("/api/tickets/{ticket_id}/review")
+async def review_ticket(ticket_id: str, decision: ReviewSubmit) -> Ticket:
+    """Send a reviewer's include/exclude/conflict decisions for this ticket's waiting run."""
+    ticket = store.get(ticket_id)
+    if ticket.run.state != "needs_review" or not ticket.run.run_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This ticket has no run waiting for review.")
+    ticket.run.state = "sending"            # before the task starts, so the board shows progress and polls
+    ticket.run.review_error = None
+    _spawn(fire_review(ticket, decision))
+    return ticket
+
+
 @app.post("/api/tickets/{ticket_id}/deploy")
 async def deploy_ticket(ticket_id: str, change: "DeployTrigger") -> Ticket:
     """Deploy this ticket's packaged run to the chosen target environment."""
@@ -581,8 +714,56 @@ async def deploy_ticket(ticket_id: str, change: "DeployTrigger") -> Ticket:
         )
     if ticket.run.deploy.state == "deploying":
         raise HTTPException(status.HTTP_409_CONFLICT, "A deploy is already in progress.")
-    _spawn(fire_deploy(ticket, change.target_env))
+    _spawn(fire_deploy(ticket, change.target_env, change.accept_drift))
     return ticket
+
+
+async def _orchestrator_post(path: str, body: dict[str, Any] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+    """POST to the orchestrator and return its JSON, or raise an HTTPException carrying its error."""
+    headers = {"X-Webhook-Token": WEBHOOK_TOKEN} if WEBHOOK_TOKEN else {}
+    try:
+        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+            resp = await client.post(f"{ORCHESTRATOR_URL}{path}", json=body)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Could not reach the orchestrator: {exc}") from exc
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {"error": resp.text[:500]}
+    if resp.status_code >= 400:
+        detail = data.get("detail") or data.get("error") or f"HTTP {resp.status_code}"
+        raise HTTPException(resp.status_code, detail if isinstance(detail, str) else str(detail))
+    return data if isinstance(data, dict) else {"result": data}
+
+
+@app.post("/api/tickets/{ticket_id}/release")
+async def release_claims(ticket_id: str) -> dict[str, Any]:
+    """Release this ticket's unshipped claims, so its versions are free for another ticket."""
+    store.get(ticket_id)
+    result = await _orchestrator_post(f"/tickets/{ticket_id}/release")
+    log.info("%s: released %s claim(s)", ticket_id, result.get("count"))
+    return result
+
+
+@app.post("/api/tickets/{ticket_id}/mark-shipped")
+async def mark_shipped(ticket_id: str, body: MarkShipped) -> dict[str, Any]:
+    """Record this ticket's packaged objects as shipped to `env` (it was deployed outside this tool)."""
+    ticket = store.get(ticket_id)
+    objects = [o.get("uuid") or o.get("name") for o in ticket.run.selected if o.get("uuid") or o.get("name")]
+    if ticket.run.state != "succeeded" or not objects:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This ticket has no packaged objects to mark as shipped.")
+    result = await _orchestrator_post("/ledger/mark-shipped", {
+        "app": ticket.application_name, "env": body.env, "objects": objects,
+        "marked_by": ticket.assignee or "board", "note": f"marked shipped from the board for {ticket_id}",
+    })
+    log.info("%s: marked %d object(s) shipped to %s", ticket_id, len(objects), body.env)
+    return result
+
+
+@app.post("/api/mcp/connect")
+async def mcp_connect() -> dict[str, Any]:
+    """Ask the orchestrator to (re)start its MCP servers."""
+    return await _orchestrator_post("/mcp/connect", timeout=240.0)
 
 
 @app.delete("/api/tickets/{ticket_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -732,6 +913,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .deploy-ctl { margin-top: 8px; display: flex; gap: 6px; align-items: center; }
   .deploy-ctl select.dep-env { font-size: 11px; padding: 3px 6px; flex: 1; }
   .deploy-ctl button { padding: 3px 10px; font-size: 11px; }
+  .drift { margin: 6px 0; color: var(--ink); }
+  .drift .check-row { display: flex; gap: 6px; align-items: baseline; margin: 3px 0; }
+  .drift .check-row input { width: auto; }
+  .drift .check-row label { margin: 0; font-size: 11px; font-weight: 600; color: var(--ink); }
+  .drift button { margin-top: 4px; padding: 3px 10px; font-size: 11px; }
   .objlist { margin: 5px 0 0; padding: 0; list-style: none; }
   .objlist li { display: flex; gap: 5px; align-items: baseline; padding: 2px 0; color: var(--ink); }
   .objlist .d0 { color: var(--purple); font-weight: 600; }
@@ -779,6 +965,57 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   .toast.show { opacity: 1; }
   .toast.bad { background: var(--red); }
+
+  .card.warn { border-left-color: var(--amber); }
+  .result.warn { color: var(--amber); }
+  .result .review-err { color: var(--red); margin-top: 4px; }
+
+  /* Review panel */
+  dialog.wide { max-width: 900px; }
+  .rv-intro { font-size: 12px; color: var(--muted); margin: 0 0 12px; }
+  .rv-section { margin: 0 0 18px; }
+  .rv-section > h4 {
+    margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+    display: flex; gap: 6px; align-items: center;
+  }
+  .rv-section > h4 .count {
+    background: #dcdfe4; border-radius: 10px; padding: 1px 7px; font-size: 11px; color: var(--ink);
+  }
+  .rv-item { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; }
+  .rv-item.t-review { border-left: 3px solid var(--amber); }
+  .rv-item.t-auto { border-left: 3px solid var(--green); }
+  .rv-item.t-excluded { border-left: 3px solid #c1c7d0; }
+  .rv-top { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .rv-name { font-weight: 600; }
+  .rv-why { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+  .rv-why li { margin: 2px 0; }
+  .rv-change { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .rv-conflict {
+    background: var(--amber-soft); border-radius: 4px; padding: 6px 8px; margin-top: 6px; font-size: 12px;
+  }
+  .rv-conflict ul { margin: 4px 0 0; padding-left: 18px; }
+  .rv-flag {
+    background: var(--blue-soft); border-radius: 4px; padding: 6px 8px; margin-top: 6px; font-size: 12px;
+  }
+  .rv-flag ul { margin: 4px 0 0; padding-left: 18px; }
+  .flagline { color: var(--blue); font-size: 10px; margin: 0 0 3px 12px; }
+  .badge.flag { background: var(--blue-soft); color: var(--blue); border-color: #b3d4ff; }
+  .rv-ctl { margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .rv-ctl label { margin: 0; font-size: 12px; color: var(--ink); font-weight: 600; }
+  .rv-ctl input[type=checkbox] { width: auto; }
+  .rv-ctl select { width: auto; min-width: 320px; background: #fff; }
+  .rv-ctl .hint { margin: 0; }
+  .rv-err {
+    background: var(--red-soft); color: var(--red); border-radius: 4px; padding: 8px 10px;
+    font-size: 12px; margin-bottom: 12px;
+  }
+  .dlg-foot {
+    padding: 12px 18px; border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: center;
+  }
+  .dlg-foot input { width: 220px; }
+  .dlg-foot label { margin: 0; }
+  .cm-list { margin: 0 0 12px; padding-left: 18px; font-size: 13px; }
+  .cm-list li { margin: 3px 0; }
 </style>
 </head>
 <body>
@@ -789,6 +1026,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="spacer"></div>
   <span id="health" class="pill">checking orchestrator&hellip;</span>
+  <button id="reconnect" hidden title="Restart the orchestrator's MCP servers">Reconnect MCP</button>
   <button id="refresh">Refresh</button>
   <button id="reset" class="danger">Clear board</button>
 </header>
@@ -837,7 +1075,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="row">
       <div>
         <label for="target_env">Target env</label>
-        <input type="text" id="target_env" value="default" required>
+        <input type="text" id="target_env" value="target" required>
       </div>
       <div>
         <label for="depth">Expansion depth</label>
@@ -880,6 +1118,50 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <h4 style="margin:0 0 8px; font-size:12px; text-transform:uppercase; color:var(--muted)">
       Webhook payload sent</h4>
     <pre id="dlg-payload"></pre>
+  </div>
+</dialog>
+
+<dialog id="review-dlg" class="wide" aria-labelledby="rv-title">
+  <div class="dlg-head">
+    <h3 id="rv-title">Review</h3>
+    <div class="spacer"></div>
+    <button type="button" id="rv-close">Cancel</button>
+  </div>
+  <div class="dlg-body">
+    <p class="rv-intro">
+      Decide what goes in the package. Objects in review are left out unless you include them.
+      Continuing validates the objects, creates the package in Appian and claims the versions it ships.
+    </p>
+    <div id="rv-error" class="rv-err" role="alert" hidden></div>
+    <div id="rv-sections"></div>
+  </div>
+  <div class="dlg-foot">
+    <label for="rv-reviewer">Reviewer</label>
+    <input type="text" id="rv-reviewer" autocomplete="off">
+    <span id="rv-summary" class="hint" aria-live="polite"></span>
+    <div class="spacer"></div>
+    <button type="button" class="primary" id="rv-submit">Continue with these decisions</button>
+  </div>
+</dialog>
+
+<dialog id="comment-dlg" aria-labelledby="cm-title">
+  <div class="dlg-head">
+    <h3 id="cm-title">Comments</h3>
+    <div class="spacer"></div>
+    <button type="button" id="cm-close">Close</button>
+  </div>
+  <div class="dlg-body">
+    <ul class="cm-list" id="cm-list"></ul>
+    <label for="cm-text">Add a comment</label>
+    <textarea id="cm-text" rows="3" placeholder="Describe what you changed, e.g. renamed the status field on the project record type"></textarea>
+    <div class="hint" id="cm-hint">
+      Comments are read when the ticket is packaged. After adding one, use Re-run, or move the card
+      back into Ready for Test.
+    </div>
+  </div>
+  <div class="dlg-foot">
+    <div class="spacer"></div>
+    <button type="button" class="primary" id="cm-add">Add comment</button>
   </div>
 </dialog>
 
@@ -936,6 +1218,7 @@ async function loadConfig() {
   // Nothing preselected: inference from the comments is the default path.
 
   $('application').value = CONFIG.catalog.application || 'Project Tracker';
+  $('target_env').value = CONFIG.defaultTargetEnv || 'target';
 
   const st = $('status');
   st.innerHTML = '';
@@ -954,6 +1237,7 @@ async function loadHealth() {
     if (!h.reachable) {
       el.className = 'pill bad';
       el.textContent = 'orchestrator unreachable';
+      $('reconnect').hidden = true;            // nothing to ask: the orchestrator itself is down
       return;
     }
     const servers = Object.entries(h.mcpServers || {});
@@ -961,9 +1245,11 @@ async function loadHealth() {
     if (h.status === 'ok' && !down.length) {
       el.className = 'pill ok';
       el.textContent = 'orchestrator ok \u00b7 MCP connected';
+      $('reconnect').hidden = true;
     } else {
       el.className = 'pill bad';
       el.textContent = 'degraded: ' + (down.join(', ') || h.status);
+      $('reconnect').hidden = false;
     }
   } catch (e) {
     el.className = 'pill bad';
@@ -984,6 +1270,7 @@ function cardClass(t) {
   if (t.run.state === 'sending') return 'busy';
   if (t.run.state === 'succeeded') return 'ok';
   if (t.run.state === 'failed') return 'bad';
+  if (t.run.state === 'needs_review' || t.run.state === 'held') return 'warn';
   return '';
 }
 
@@ -1003,9 +1290,20 @@ function renderDeploy(t) {
     outcome = '<div class="deploy ok"><b>\u2713 Deployed to ' + esc(d.target_env || '')
       + '</b>' + deploySteps(d) + '</div>';
   } else if (d.state === 'needs_attention') {
+    const drift = pendingDrift(d);
+    const driftCtl = drift.length
+      ? '<div class="drift"><div class="hint">Changed since packaging. Tick what may ship anyway:</div>'
+        + drift.map((x, i) => {
+            const cid = 'drift-' + esc(t.ticket_id) + '-' + i;
+            return '<div class="check-row"><input type="checkbox" class="drift-pick" id="' + cid + '" value="'
+              + esc(x.uuid) + '" checked><label for="' + cid + '">' + esc(x.name || x.uuid)
+              + ' <span class="hint">(' + esc(x.reason || 'changed') + ')</span></label></div>';
+          }).join('')
+        + '<button data-act="accept-drift" class="primary">Deploy anyway with these changes</button></div>'
+      : '';
     outcome = '<div class="deploy warn"><b>\u26a0 Needs attention \u00b7 ' + esc(d.target_env || '')
       + '</b><div>' + esc(d.error || 'Inspection reported problems; deploy withheld.')
-      + '</div>' + deploySteps(d) + '</div>';
+      + '</div>' + driftCtl + deploySteps(d) + '</div>';
   } else if (d.state === 'failed') {
     outcome = '<div class="deploy bad"><b>\u2717 Deploy failed \u00b7 '
       + esc(d.error_code || 'error') + '</b><div>' + esc(d.error || '') + '</div>'
@@ -1022,7 +1320,22 @@ function renderDeploy(t) {
     : '<span class="hint">no deploy environments configured</span>';
 
   const control = '<div class="deploy-ctl">' + picker + '</div>';
-  return outcome + control;
+  // Ledger actions for a package that has not shipped through this tool yet.
+  const ledgerCtl = d.state !== 'succeeded'
+    ? '<div class="deploy-ctl">'
+      + (envs.length ? '<button data-act="mark-shipped" title="It was deployed outside this tool: record the '
+        + 'selected environment as having these objects">Mark shipped</button>' : '')
+      + '<button data-act="release" title="Free this ticket\'s claimed versions for another ticket">'
+      + 'Release claims</button></div>'
+    : '';
+  return outcome + control + ledgerCtl;
+}
+
+// The drifted objects of the last drift check that were not accepted (empty when none).
+function pendingDrift(d) {
+  const steps = (d.steps || []).filter(s => s.name === 'drift_check' && s.data && Array.isArray(s.data.drift));
+  const last = steps[steps.length - 1];
+  return last ? last.data.drift.filter(x => !x.accepted && x.uuid) : [];
 }
 
 function deploySteps(d) {
@@ -1032,12 +1345,25 @@ function deploySteps(d) {
   return steps ? '<ul class="objlist dep-steps">' + steps + '</ul>' : '';
 }
 
+// {object uuid: [flag, ...]} from the run's v2 proposal (empty without one).
+function proposalFlags(r) {
+  const out = {};
+  const p = r.proposal || {};
+  for (const tier of ['auto', 'review', 'excluded']) {
+    for (const e of (p[tier] || [])) {
+      if (e.uuid && e.flags && e.flags.length) out[e.uuid] = e.flags;
+    }
+  }
+  return out;
+}
+
 function renderResult(t) {
   const r = t.run;
   if (r.state === 'sending') {
     return '<div class="result"><span class="spin"></span> packaging&hellip;</div>';
   }
   if (r.state === 'succeeded') {
+    const flagsOf = proposalFlags(r);
     const items = r.selected.map(o => {
       const cls = o.origin === 'dependent' ? 'd1' : 'd0';
       let why;
@@ -1045,9 +1371,14 @@ function renderResult(t) {
       else if (o.origin === 'inferred') why = 'read from comments';
       else why = o.reason || 'dependent';
       const conf = o.confidence ? '<span class="badge">' + esc(o.confidence) + '</span>' : '';
+      const fl = flagsOf[o.uuid] || [];
+      const badge = fl.length
+        ? '<span class="badge flag" title="' + esc(fl.map(f => f.message).join(' | ')) + '">\u2691 '
+          + fl.length + ' flag' + (fl.length > 1 ? 's' : '') + '</span>' : '';
       return '<li><span class="' + cls + '">' + esc(o.name || o.uuid) + '</span>'
            + '<span class="badge">' + esc(o.type || '') + '</span>'
-           + '<span class="badge">' + esc(why) + '</span>' + conf + '</li>';
+           + '<span class="badge">' + esc(why) + '</span>' + conf + badge + '</li>'
+           + fl.map(f => '<li class="flagline">\u2691 ' + esc(f.message) + '</li>').join('');
     }).join('');
     return '<div class="result ok"><b>\u2713 ' + esc(r.package_name || 'Package created')
          + ' \u00b7 ' + r.selected.length + ' objects</b><ul class="objlist">' + items + '</ul>'
@@ -1056,11 +1387,16 @@ function renderResult(t) {
   if (r.state === 'needs_review' || r.state === 'held') {
     // PICKER_MODE=v2: the orchestrator is waiting for a person, or a reviewer held the run.
     const c = r.proposal_counts || {};
-    return '<div class="result"><b>' + (r.state === 'held' ? 'Held by a reviewer' : 'Needs review') + '</b>'
-      + '<div>' + esc(String(c.auto || 0)) + ' auto, ' + esc(String(c.review || 0)) + ' review, '
-      + esc(String(c.excluded || 0)) + ' excluded, ' + esc(String(c.conflicts || 0)) + ' conflict(s)</div>'
-      + (r.state === 'held' ? '<div class="hint">Nothing was packaged or claimed.</div>'
-         : '<div class="hint">POST /runs/' + esc(r.run_id || '') + '/review to continue.</div>') + '</div>';
+    const counts = '<div>' + esc(String(c.auto || 0)) + ' auto, ' + esc(String(c.review || 0)) + ' review, '
+      + esc(String(c.excluded || 0)) + ' excluded, ' + esc(String(c.conflicts || 0)) + ' conflict(s)'
+      + (c.flags ? ', ' + esc(String(c.flags)) + ' flag(s)' : '') + '</div>';
+    if (r.state === 'held') {
+      return '<div class="result warn"><b>Held by a reviewer</b>' + counts
+        + '<div class="hint">Nothing was packaged or claimed. Re-run to try again.</div></div>';
+    }
+    return '<div class="result warn"><b>\u26a0 Needs review</b>' + counts
+      + (r.review_error ? '<div class="review-err">Review not accepted: ' + esc(r.review_error) + '</div>' : '')
+      + '<div class="deploy-ctl"><button data-act="review" class="primary">Review objects</button></div></div>';
   }
   if (r.state === 'failed') {
     const un = (r.unresolved || []).map(u =>
@@ -1119,7 +1455,10 @@ function render() {
         renderResult(t) +
         '<div class="actions">' +
           (t.run.state !== 'idle' ? '<button data-act="detail">Details</button>' : '') +
+          '<button data-act="comment">Comment' + (t.comments.length ? ' (' + t.comments.length + ')' : '') + '</button>' +
           (t.run.state === 'failed' ? '<button data-act="retry">Retry</button>' : '') +
+          (t.run.state === 'needs_review' || t.run.state === 'held'
+            ? '<button data-act="retry" title="Package again, reading the current comments">Re-run</button>' : '') +
           '<button data-act="delete" class="danger">Delete</button>' +
         '</div>';
 
@@ -1150,10 +1489,23 @@ function render() {
           if (act === 'delete') remove(t.ticket_id);
           if (act === 'retry') retry(t.ticket_id);
           if (act === 'detail') showDetail(t.ticket_id);
+          if (act === 'review') openReview(t.ticket_id);
+          if (act === 'comment') openComments(t.ticket_id);
           if (act === 'deploy') {
             const sel = card.querySelector('.dep-env');
             deploy(t.ticket_id, sel ? sel.value : null);
           }
+          if (act === 'accept-drift') {
+            const picks = Array.from(card.querySelectorAll('.drift-pick:checked')).map(c => c.value);
+            if (!picks.length) { toast('Tick at least one object, or re-deploy normally', true); return; }
+            const env = (t.run.deploy && t.run.deploy.target_env) || (card.querySelector('.dep-env') || {}).value;
+            deploy(t.ticket_id, env, picks);
+          }
+          if (act === 'mark-shipped') {
+            const sel = card.querySelector('.dep-env');
+            markShipped(t.ticket_id, sel ? sel.value : null);
+          }
+          if (act === 'release') releaseClaims(t.ticket_id);
         });
       });
 
@@ -1236,18 +1588,59 @@ async function retry(id) {
   } catch (e) { toast('Retry failed: ' + e.message, true); }
 }
 
-async function deploy(id, env) {
+async function deploy(id, env, acceptDrift) {
   if (!env) { toast('No target environment selected', true); return; }
+  const body = {target_env: env};
+  if (acceptDrift && acceptDrift.length) body.accept_drift = acceptDrift;
   try {
     await api('/api/tickets/' + encodeURIComponent(id) + '/deploy', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({target_env: env}),
+      body: JSON.stringify(body),
     });
-    toast(id + ' \u2192 deploying to ' + env);
+    toast(id + ' \u2192 deploying to ' + env + (body.accept_drift ? ' (accepting ' + body.accept_drift.length
+          + ' changed object(s))' : ''));
     await refresh();
     schedulePoll();
   } catch (e) { toast('Deploy failed: ' + e.message, true); }
+}
+
+async function markShipped(id, env) {
+  if (!env) { toast('No environment selected', true); return; }
+  if (!confirm('Record ' + id + '\'s objects as already deployed to ' + env + '? Use this only when it was '
+               + 'deployed outside this tool.')) return;
+  try {
+    await api('/api/tickets/' + encodeURIComponent(id) + '/mark-shipped', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({env: env}),
+    });
+    toast(id + ': marked as shipped to ' + env);
+  } catch (e) { toast('Mark shipped failed: ' + e.message, true); }
+}
+
+async function releaseClaims(id) {
+  if (!confirm('Release ' + id + '\'s claimed versions? Another ticket can then package them.')) return;
+  try {
+    const r = await api('/api/tickets/' + encodeURIComponent(id) + '/release', {method: 'POST'});
+    toast(id + ': released ' + ((r && r.count) || 0) + ' claim(s)');
+  } catch (e) { toast('Release failed: ' + e.message, true); }
+}
+
+async function reconnectMcp() {
+  const btn = $('reconnect');
+  btn.disabled = true;
+  btn.textContent = 'Reconnecting\u2026';
+  try {
+    await api('/api/mcp/connect', {method: 'POST'});
+    toast('MCP servers reconnected');
+  } catch (e) {
+    toast('Reconnect failed: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Reconnect MCP';
+    loadHealth();
+  }
 }
 
 async function remove(id) {
@@ -1280,6 +1673,201 @@ function showDetail(id) {
   $('dlg-payload').textContent = JSON.stringify(t.run.sent_payload || {}, null, 2);
   $('detail').showModal();
 }
+
+// --------------------------------------------------------------------------
+// Review panel: every object of the v2 proposal, why it is where it is, and a control to change it.
+// --------------------------------------------------------------------------
+let REVIEW_ID = null;
+
+const CONFLICT_CHOICES = [
+  ['exclude', 'Leave out of the package'],
+  ['bundle', 'Include: ship it with everything pending on it (bundle)'],
+  ['override', 'Include: ship it anyway (override)'],
+  ['hold', 'Hold: stop the whole package'],
+];
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return isNaN(d) ? iso : d.toLocaleString();
+}
+
+function reasonsOf(e) {
+  const list = (e.reasons && e.reasons.length) ? e.reasons : (e.reason ? [e.reason] : []);
+  return list.concat(e.warnings || []);
+}
+
+function conflictBlock(cs) {
+  return cs.map(c => {
+    const vers = (c.versions || []).map(v =>
+      '<li>v' + esc(v.token == null ? '?' : v.token) + ' saved by <b>' + esc(v.saved_by || 'unknown') + '</b> on '
+      + esc(fmtTime(v.saved_on)) + ' \u2014 ' + esc(v.belongs_to || v.class || '') + '</li>').join('');
+    return '<div class="rv-conflict"><b>' + esc(c.severity === 'warn' ? 'Warning' : 'Conflict') + ':</b> '
+      + esc(c.reason || c.kind) + (vers ? '<ul>' + vers + '</ul>' : '') + '</div>';
+  }).join('');
+}
+
+// Flags: other unshipped work on the object, or the object already in another package. Never blocking.
+function flagBlock(flags) {
+  return (flags || []).map(f => {
+    const vers = (f.versions || []).map(v =>
+      '<li>v' + esc(v.token == null ? '?' : v.token) + ' saved by <b>' + esc(v.saved_by || 'unknown') + '</b> on '
+      + esc(fmtTime(v.saved_on)) + ' \u2014 ' + esc(v.belongs_to || v.class || '') + '</li>').join('');
+    return '<div class="rv-flag"><b>\u2691 Flag:</b> ' + esc(f.message || f.code)
+      + (vers ? '<ul>' + vers + '</ul>' : '') + '</div>';
+  }).join('');
+}
+
+function itemHtml(e, tier, conflicts, idx) {
+  const id = 'rv-' + tier + '-' + idx;
+  const why = reasonsOf(e).map(r => '<li>' + esc(r) + '</li>').join('');
+  const change = e.change_summary && e.change_summary.summary_text
+    ? '<div class="rv-change">Changed: ' + esc(e.change_summary.summary_text) + '</div>' : '';
+  let ctl;
+  if (conflicts.length) {
+    const opts = CONFLICT_CHOICES.map(([v, l]) => '<option value="' + v + '">' + esc(l) + '</option>').join('');
+    ctl = '<label for="' + id + '">Decision</label>'
+      + '<select id="' + id + '" data-uuid="' + esc(e.uuid) + '" data-kind="conflict">' + opts + '</select>';
+  } else {
+    const checked = tier === 'auto' ? ' checked' : '';
+    const label = tier === 'auto' ? 'In the package (untick to remove)'
+      : tier === 'review' ? 'Include in the package' : 'Add to the package';
+    ctl = '<input type="checkbox" id="' + id + '" data-uuid="' + esc(e.uuid) + '" data-kind="' + tier + '"' + checked + '>'
+      + '<label for="' + id + '">' + esc(label) + '</label>';
+  }
+  return '<div class="rv-item t-' + tier + '">'
+    + '<div class="rv-top"><span class="rv-name">' + esc(e.name || e.uuid) + '</span>'
+    + '<span class="badge">' + esc(e.type || '') + '</span>'
+    + (e.origin ? '<span class="badge">' + esc(e.origin) + '</span>' : '') + '</div>'
+    + (why ? '<ul class="rv-why" aria-label="Why">' + why + '</ul>' : '')
+    + change + conflictBlock(conflicts) + flagBlock(e.flags)
+    + '<div class="rv-ctl">' + ctl + '</div></div>';
+}
+
+function openReview(id) {
+  const t = TICKETS.find(x => x.ticket_id === id);
+  if (!t) return;
+  const p = t.run.proposal;
+  if (!p) { toast('No proposal recorded for ' + id + '. Re-run it.', true); return; }
+  REVIEW_ID = id;
+  $('rv-title').textContent = 'Review ' + t.ticket_id + ' \u2014 ' + t.summary;
+
+  const excludedIds = new Set((p.excluded || []).map(e => e.uuid));
+  const byObject = {};
+  for (const c of (p.conflicts || [])) {
+    const u = c.object && c.object.uuid;
+    if (!u || excludedIds.has(u)) continue;          // a conflict on an excluded object needs no decision
+    (byObject[u] = byObject[u] || []).push(c);
+  }
+
+  const section = (title, hint, tier, list) => list.length
+    ? '<div class="rv-section"><h4>' + esc(title) + ' <span class="count">' + list.length + '</span></h4>'
+      + (hint ? '<div class="hint" style="margin:-4px 0 8px">' + esc(hint) + '</div>' : '')
+      + list.map((e, i) => itemHtml(e, tier, byObject[e.uuid] || [], i)).join('') + '</div>'
+    : '';
+
+  $('rv-sections').innerHTML =
+    section('Needs your decision', 'Left out unless you include it.', 'review', p.review || [])
+    + section('Going in automatically', '', 'auto', p.auto || [])
+    + section('Left out', 'Not changed in this work, or not needed. Tick one to add it anyway.', 'excluded', p.excluded || [])
+    || '<div class="empty">The proposal has no objects.</div>';
+
+  const err = $('rv-error');
+  err.hidden = !t.run.review_error;
+  err.textContent = t.run.review_error ? 'The last review was not accepted: ' + t.run.review_error : '';
+  if (!$('rv-reviewer').value) $('rv-reviewer').value = t.assignee || '';
+  $('rv-sections').querySelectorAll('input, select').forEach(el => el.addEventListener('change', updateReviewSummary));
+  updateReviewSummary();
+  $('review-dlg').showModal();
+}
+
+function collectReview() {
+  const include = [], exclude = [], decisions = {};
+  let going = 0, hold = false;
+  $('rv-sections').querySelectorAll('[data-kind]').forEach(el => {
+    const u = el.dataset.uuid, kind = el.dataset.kind;
+    if (kind === 'conflict') {
+      if (el.value === 'exclude') exclude.push(u);
+      else { decisions[u] = el.value; if (el.value === 'hold') hold = true; else going++; }
+    } else if (kind === 'auto') {
+      if (el.checked) going++; else exclude.push(u);
+    } else if (el.checked) {                          // review or excluded, ticked
+      include.push(u); going++;
+    }
+  });
+  return {include, exclude, conflict_decisions: decisions, going, hold};
+}
+
+function updateReviewSummary() {
+  const d = collectReview();
+  $('rv-summary').textContent = d.hold
+    ? 'Hold: nothing will be packaged.'
+    : d.going + ' object(s) will go in the package.';
+}
+
+$('rv-submit').addEventListener('click', async () => {
+  const id = REVIEW_ID;
+  const d = collectReview();
+  const reviewer = $('rv-reviewer').value.trim();
+  if (!reviewer) { toast('Enter the reviewer name', true); $('rv-reviewer').focus(); return; }
+  if (!d.hold && d.going === 0) {
+    toast('Nothing would go in the package. Include an object, or choose Hold.', true);
+    return;
+  }
+  if (d.hold && !confirm('Hold stops this package: nothing is created or claimed. Continue?')) return;
+  try {
+    await api('/api/tickets/' + encodeURIComponent(id) + '/review', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reviewer: reviewer, include: d.include, exclude: d.exclude,
+                            conflict_decisions: d.conflict_decisions}),
+    });
+    $('review-dlg').close();
+    toast(id + ': review sent' + (d.hold ? ' (hold)' : ''));
+    await refresh();
+    schedulePoll();
+  } catch (e) { toast('Review failed: ' + e.message, true); }
+});
+$('rv-close').addEventListener('click', () => $('review-dlg').close());
+
+// --------------------------------------------------------------------------
+// Comments on an existing ticket
+// --------------------------------------------------------------------------
+let COMMENT_ID = null;
+
+function renderComments(t) {
+  $('cm-title').textContent = 'Comments \u2014 ' + t.ticket_id;
+  $('cm-list').innerHTML = t.comments.length
+    ? t.comments.map(c => '<li>' + esc(c) + '</li>').join('')
+    : '<li class="hint">No comments yet.</li>';
+}
+
+function openComments(id) {
+  const t = TICKETS.find(x => x.ticket_id === id);
+  if (!t) return;
+  COMMENT_ID = id;
+  renderComments(t);
+  $('cm-text').value = '';
+  $('comment-dlg').showModal();
+  $('cm-text').focus();
+}
+
+$('cm-add').addEventListener('click', async () => {
+  const text = $('cm-text').value.trim();
+  if (!text) { toast('Write a comment first', true); return; }
+  try {
+    const t = await api('/api/tickets/' + encodeURIComponent(COMMENT_ID) + '/comments', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: text}),
+    });
+    $('cm-text').value = '';
+    renderComments(t);
+    toast('Comment added. Re-run, or move the card into Ready for Test, to use it.');
+    await refresh();
+  } catch (e) { toast('Could not add the comment: ' + e.message, true); }
+});
+$('cm-close').addEventListener('click', () => $('comment-dlg').close());
 
 $('create').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1319,6 +1907,7 @@ $('create').addEventListener('submit', async (e) => {
 });
 
 $('refresh').addEventListener('click', () => { refresh(); loadHealth(); });
+$('reconnect').addEventListener('click', reconnectMcp);
 $('reset').addEventListener('click', async () => {
   if (!confirm('Remove every ticket from the board? Packages already created in Appian are not affected.')) return;
   await api('/api/reset', {method: 'POST'});

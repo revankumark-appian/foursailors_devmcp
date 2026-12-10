@@ -74,7 +74,8 @@ def test_the_event_only_reads_from_appian_and_creates_no_run(env):
     runs_before = len(a.store.list(200))
     env.client.post("/webhook/jira", json=body())
     assert mutating_dev_calls(env.hub) == []
-    assert set(env.hub.tools()) <= {"listApplications", "listObjects"}
+    # list_environments (Deployment MCP, read only) picks the environment the baseline is recorded against.
+    assert set(env.hub.tools()) <= {"listApplications", "listObjects", "list_environments"}
     assert len(a.store.list(200)) == runs_before
     assert env.hub.max_in_flight == 1
 

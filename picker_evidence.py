@@ -847,12 +847,18 @@ async def attribute_changes(
     work_started_at: datetime | None,
     ended_at: datetime,
     claims: Mapping[str, list[Mapping[str, Any]]] | None = None,
+    independent: bool = False,
 ) -> AttributionResult:
     """Classify every pending version as mine, foreign, claimed_by_other, system or unknown.
 
     `claims` is `{object_uuid: [{"token": ..., "ticket_id": ...}]}`. Phase 2 does
     not read the claims table, so the orchestrator passes nothing; the
     classification is here for the phases that create claims.
+
+    `independent` (PICKER_INDEPENDENT_TICKETS): the work window is only this ticket's own In Progress ->
+    Ready for Test span. The fallbacks to the developer's previous Ready for Test or to the baseline are
+    not used, since they would borrow time from other tickets. Every version saved inside the window
+    carries the `in_window` signal, whatever its class, so a claimed one can still be recognised.
     """
     claims = claims or {}
     warnings: list[dict[str, Any]] = []
@@ -869,6 +875,11 @@ async def attribute_changes(
         mode, reason = MODE_WINDOW_ONLY, "the ticket names no developer"
     elif unmapped:
         mode, reason = MODE_WINDOW_ONLY, f"unmapped developer(s): {', '.join(unmapped)}"
+    elif independent:
+        # The final flow: "modified by the assignee after In Progress" needs identity, and a mapped assignee
+        # gives it, however many people have saved in the application.
+        mode = MODE_USER_AND_WINDOW
+        reason = f"assignee mapped ({', '.join(sorted(dev_users))}); saves are attributed by who made them"
     elif len(observed) <= 1:
         mode = MODE_WINDOW_ONLY
         reason = (
@@ -889,6 +900,8 @@ async def attribute_changes(
         start, start_source = work_started_at, "payload.work_started_at"
     elif inflight is not None and inflight.started_at is not None:
         start, start_source = inflight.started_at, "in_progress_event"
+    elif independent:
+        pass                                 # no In Progress event: this ticket has no window of its own
     else:
         previous = [
             t for d in developers if d.appian
@@ -957,6 +970,8 @@ async def attribute_changes(
             av = AttributedVersion(v.token, v.saved_by, v.saved_on, FOREIGN)
             scoped = in_scope(obj, v)
             claimed = claimed_by(obj.uuid, v.token)
+            if scoped and independent:
+                av.signals.append("in_window")          # read by the independent-ticket tier rules
 
             if claimed:
                 av.klass, av.reason = CLAIMED, f"claimed by {', '.join(claimed)}"

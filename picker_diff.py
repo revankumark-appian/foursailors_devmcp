@@ -612,8 +612,14 @@ def diff_record_type(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str
         if uuid not in f_new:
             fields["removed"].append({"uuid": uuid, "name": f.get("fieldName"), "label": f.get("displayName")})
 
-    r_old, r_new = _rt_relationships(old), _rt_relationships(new)
-    relationships: dict[str, list[Any]] = {"added": [], "removed": [], "changed": []}
+    # The Dev MCP's getRecordType leaves `relationships` out entirely when it reads a past `version` (the
+    # current version has it). A missing key is "not reported", not "none": comparing it against the
+    # other side would report every relationship as added (or removed). Compare only when both sides
+    # report them; otherwise mark the comparison as not made.
+    rels_known = "relationships" in old and "relationships" in new
+    r_old = _rt_relationships(old) if rels_known else {}
+    r_new = _rt_relationships(new) if rels_known else {}
+    relationships: dict[str, Any] = {"added": [], "removed": [], "changed": [], "compared": rels_known}
     for uuid, r in r_new.items():
         if uuid not in r_old:
             relationships["added"].append({"uuid": uuid, "name": r.get("relationshipName"),
@@ -713,6 +719,9 @@ def summarize_record_type(
         added_terms.append(str(r["to"] or ""))
         removed_terms.append(str(r["from"] or ""))
         parts.append(f'changed relationship "{r["from"]}"')
+    if not rels.get("compared", True):
+        summary.details["relationships_note"] = (
+            "relationships not compared: the Dev MCP does not return them for past record type versions")
     cols = delta["list_columns"]
     if cols["added"] or cols["removed"]:
         added_terms += [str(labels.get(c) or "") for c in cols["added"]]

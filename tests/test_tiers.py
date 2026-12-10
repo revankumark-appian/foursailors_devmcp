@@ -85,13 +85,23 @@ async def test_review_a_change_nothing_in_the_ticket_explains(ledger):
     assert e["tier"] == REVIEW and e["reason"].startswith("unexplained: changed in this work") and e["confidence"] == "low"
 
 
-async def test_review_text_only_evidence(ledger):
+async def test_text_only_evidence_is_auto_with_user_identity_but_review_without(ledger, tmp_path):
+    # With user identity, a ticket that mentions the object by name ("project record type modified") is enough:
+    # every pending version is already proven this developer's, in this ticket's window, with no conflict.
     a, p, inv = await uaw(ledger)
     (u,) = ids(inv, "S_Weak")
     out = proposal(a, p, inv, plan=plan_of(inv, base=(u,)),
                    cands=[cand(u, "S_Weak", matched=True, eligible=False, strong=False, score=0.74)])
     e = by_name(out)["S_Weak"]
-    assert e["tier"] == REVIEW and e["reason"].startswith("text-only evidence") and e["confidence"] == "medium"
+    assert e["tier"] == AUTO and e["reason"].startswith("the ticket mentions this object by name or description")
+
+    # Without user identity the same name-only match still needs a person.
+    b, q, inv_b = await wo(ledger_in(tmp_path / "wo"))
+    (w,) = ids(inv_b, "S_WWeak")
+    out_b = proposal(b, q, inv_b, plan=plan_of(inv_b, base=(w,)),
+                     cands=[cand(w, "S_WWeak", matched=True, eligible=False, strong=False, score=0.74)])
+    e_b = by_name(out_b)["S_WWeak"]
+    assert e_b["tier"] == REVIEW and e_b["reason"].startswith("text-only evidence")
 
 
 async def test_review_any_conflict(ledger):

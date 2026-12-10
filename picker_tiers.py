@@ -22,9 +22,10 @@ Conflicts (plan 3.7), by attribution mode:
 Tiers (plan 3.8):
 
 * `auto`: pending, every pending version mine, no conflict, nothing needing a person,
-  and corroborated: a pending object the ticket names, or a strong text match against the
-  change made in this work (in `window_only` mode only those two count), or a required
-  precedent of an `auto` object.
+  and corroborated: a pending object the ticket names, or a text match against the change
+  made in this work, or (with user identity) the ticket mentioning the object by name or
+  description, or a required precedent of an `auto` object. In `window_only` mode only an
+  explicitly named object or a strong match on the change counts.
 * `review`: anything that needs a person (see `_review_reasons`).
 * `excluded`: named in the text but not pending, a dependent unchanged on an additive
   change, a test or scratch object (`TEST_OBJECT_DENYLIST`).
@@ -39,7 +40,7 @@ from __future__ import annotations
 import fnmatch
 import os
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Mapping
 
@@ -54,16 +55,25 @@ CONFLICT, WARN = "conflict", "warn"
 
 @dataclass(frozen=True)
 class TierConfig:
-    """`TEST_OBJECT_DENYLIST`: comma-separated patterns, matched case-insensitively on the object name."""
+    """`TEST_OBJECT_DENYLIST`: comma-separated patterns, matched case-insensitively on the object name.
+
+    `PICKER_INDEPENDENT_TICKETS`: judge each ticket only on its own work. An object goes in when this
+    ticket's developer changed it inside this ticket's work window; other unshipped work on the same object
+    (earlier saves, other people, other tickets' claims) becomes a non-blocking flag instead of a conflict,
+    and an object nobody changed in this ticket's work is left out instead of sent to review.
+    """
 
     denylist: tuple[str, ...] = DEFAULT_DENYLIST
+    independent: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "TierConfig":
-        raw = (env if env is not None else os.environ).get("TEST_OBJECT_DENYLIST")
+        source = env if env is not None else os.environ
+        independent = str(source.get("PICKER_INDEPENDENT_TICKETS", "")).strip().lower() in {"1", "true", "yes", "on"}
+        raw = source.get("TEST_OBJECT_DENYLIST")
         if raw is None:
-            return cls()
-        return cls(denylist=tuple(p.strip() for p in raw.split(",") if p.strip()))
+            return cls(independent=independent)
+        return cls(denylist=tuple(p.strip() for p in raw.split(",") if p.strip()), independent=independent)
 
     def match(self, name: str | None) -> str | None:
         if not name:
@@ -169,12 +179,15 @@ def detect_conflicts(
                 add("outside_window_same_developer", CONFLICT,
                     "saved by this ticket's developer, but outside the work window (another story's work)",
                     outside, signals=["outside_window"])
-            later_than_foreign = [m for m in mine for f in versions
-                                  if f.klass == FOREIGN and f.saved_on and m.saved_on and f.saved_on < m.saved_on]
+            # Another developer's earlier save only: this developer's own earlier save outside the window
+            # is `outside_window_same_developer` above, not "another developer".
+            other_devs = [f for f in versions if f.klass == FOREIGN and "outside_window" not in f.signals]
+            later_than_foreign = [m for m in mine for f in other_devs
+                                  if f.saved_on and m.saved_on and f.saved_on < m.saved_on]
             if later_than_foreign:
                 add("saved_after_other_developer", CONFLICT,
                     "this ticket's save came after another developer's, so the newest version holds both",
-                    later_than_foreign + [f for f in versions if f.klass == FOREIGN], signals=["mine_after_foreign"])
+                    later_than_foreign + other_devs, signals=["mine_after_foreign"])
             for other in others:
                 users = {d.get("appian") for d in other.developers if d.get("appian")}
                 if not users or other.started_at is None:
@@ -233,6 +246,9 @@ class Proposal:
     excluded: list[dict[str, Any]]
     conflicts: list[dict[str, Any]]
     warnings: list[dict[str, Any]]
+    # PICKER_INDEPENDENT_TICKETS: what would have been conflicts, kept for a person to see but never blocking.
+    flags: list[dict[str, Any]] = field(default_factory=list)
+    independent: bool = False
 
     def entries(self) -> list[dict[str, Any]]:
         return self.auto + self.review + self.excluded
@@ -240,10 +256,12 @@ class Proposal:
     def to_dict(self) -> dict[str, Any]:
         return {
             "attribution_mode": self.mode, "attribution_mode_reason": self.mode_reason,
+            "independent": self.independent,
             "auto": self.auto, "review": self.review, "excluded": self.excluded, "conflicts": self.conflicts,
-            "warnings": self.warnings,
+            "flags": self.flags, "warnings": self.warnings,
             "counts": {"auto": len(self.auto), "review": len(self.review), "excluded": len(self.excluded),
-                       "conflicts": len(self.conflicts)},
+                       "conflicts": len(self.conflicts),
+                       **({"flags": len(self.flags)} if self.independent else {})},
         }
 
 
@@ -312,9 +330,27 @@ def build_proposal(
             "classes": c.get("classes", []), "required_by": c.get("required_by"),
             "foreign_change": compact_summary(foreign_summaries.get(c["uuid"]) or summaries.get(c["uuid"])),
         })
+    # Independent tickets: other unshipped work on an object is shown, not decided. Each conflict becomes a
+    # flag on its object (same detail: who saved what, when, which ticket), and nothing blocks on it.
+    independent = cfg.independent
+    flags: list[dict[str, Any]] = []
+    if independent:
+        # This developer's save outside the window is a review reason of its own (see `own`), so it is
+        # not repeated as a flag.
+        flags = [{**c, "flag": True} for c in conflicts if c["kind"] != "outside_window_same_developer"]
+        conflicts = []
     conflicts_by: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for c in conflicts:
         conflicts_by[c["object"]["uuid"]].append(c)
+    flags_by: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for f in flags:
+        flags_by[f["object"]["uuid"]].append(f)
+
+    def flag_view(u: str | None) -> list[dict[str, Any]]:
+        """The flags of one object, compact, for its entry."""
+        return [{"code": f["kind"], "severity": f["severity"], "message": f["reason"],
+                 "versions": f.get("versions", []), "other_tickets": f.get("other_tickets", []),
+                 "claimed_by": f.get("claimed_by", [])} for f in flags_by.get(u or "", [])]
 
     needs_by: dict[str, list[dict[str, Any]]] = defaultdict(list)           # requirer -> not-packageable things
     for item in plan.required_but_not_packageable:
@@ -334,9 +370,16 @@ def build_proposal(
         origin_today = today.get(x, {}).get("origin")
         d: dict[str, Any] = {"uuid": x, "name": name, "type": meta.get("type"), "signals": [], "reasons": [],
                              "notes": [], "warnings": [], "tier": REVIEW, "corroborated": False, "exact": False,
-                             "strong_text": False}
+                             "strong_text": False, "cautions": []}
+        # Independent tickets (the final flow): the decision is only "did the assignee change it after In
+        # Progress, and does the ticket name it". Everything else worth knowing (a test-like name, a type
+        # that may need DB scripts or a customization file, an unpublished draft...) is a caution shown as
+        # a flag, not a reason to stop. Strict mode keeps them as review reasons.
+        cautions: list[str] = d["cautions"]
         pattern = cfg.match(name)
-        if pattern:
+        if pattern and independent:
+            cautions.append(f'the name matches TEST_OBJECT_DENYLIST pattern "{pattern}": is it a test or scratch object?')
+        elif pattern:
             d["signals"].append(sig("denylist", pattern, 1.0))
             d["tier"] = REVIEW if as_precedent else EXCLUDED
             d["reasons"] = [f'matches TEST_OBJECT_DENYLIST pattern "{pattern}"'
@@ -362,14 +405,64 @@ def build_proposal(
 
         d["signals"].append(sig("pending", [v.token for v in pend.pending], 0.0))
         review: list[str] = []
+        # A caution in the final flow, a review reason in strict mode.
+        note = cautions.append if independent else review.append
         av = attributed.get(x)
         if av is not None:
             d["signals"].append(sig("attribution", {"mode": attribution.mode, "counts": av.counts}, 0.0))
-            if any(v.klass == SYSTEM for v in av.versions):
-                review.append("saved by a shared or system account, so it cannot be attributed to this ticket")
-            if any(v.klass == UNKNOWN for v in av.versions):
-                review.append("some saves carry no author, so they cannot be attributed")
-            if not any(v.klass == MINE for v in av.versions) and not conflicts_by.get(x):
+            not_mine = not any(v.klass == MINE for v in av.versions)
+            if independent:
+                # The final flow, judged only on this ticket's In Progress -> Ready window:
+                #   the assignee changed it after In Progress   -> auto when the ticket names it, else review
+                #   that save is already claimed by another ticket -> review, naming that ticket
+                #   nothing of the assignee's after In Progress (someone else's work, or the assignee's own
+                #   save from before In Progress)                 -> excluded, saying which
+                def when(v: Any) -> str:
+                    return f"v{v.token} on {iso(v.saved_on) or 'an unknown time'}"
+
+                out_dev = [v for v in av.versions if v.klass == FOREIGN and "outside_window" in v.signals]
+                claimed_in = [v for v in av.versions if v.klass == CLAIMED and "in_window" in v.signals]
+                if any(v.klass == UNKNOWN for v in av.versions):
+                    review.append("some saves carry no author, so they cannot be attributed")
+                if claimed_in:
+                    tickets = sorted({str(c.get("ticket_id")) for v in claimed_in for c in claims.get(x, [])
+                                      if str(c.get("token")) == str(v.token)})
+                    review.append(f"saved after this ticket went In Progress "
+                                  f"({', '.join(when(v) for v in claimed_in)}), but already claimed by "
+                                  f"{', '.join(tickets) or 'another ticket'}: decide which ticket it belongs to")
+                if (not_mine and not claimed_in and origin_today != "seed" and av.versions
+                        and all(v.klass in (FOREIGN, CLAIMED, SYSTEM) for v in av.versions)):
+                    d["tier"] = EXCLUDED
+                    if out_dev:
+                        who = ", ".join(sorted({v.saved_by for v in out_dev if v.saved_by})) or "the assignee"
+                        if attribution.window_start is None:
+                            d["reasons"] = [f"saved by {who}, but this ticket never went In Progress, so there is "
+                                            f"no window to place it in ({', '.join(when(v) for v in out_dev)})"]
+                        else:
+                            d["reasons"] = [f"saved by {who} only before this ticket went In Progress "
+                                            f"({', '.join(when(v) for v in out_dev)}), so it is left out"]
+                    elif all(v.klass == CLAIMED for v in av.versions):
+                        tickets = sorted({str(c.get("ticket_id")) for v in av.versions for c in claims.get(x, [])
+                                          if str(c.get("token")) == str(v.token)})
+                        d["reasons"] = [f"its pending change was saved before this ticket went In Progress and is "
+                                        f"claimed by {', '.join(tickets) or 'another ticket'}, so it is left out"]
+                    else:
+                        users = sorted({v.saved_by for v in av.versions if v.saved_by})
+                        d["reasons"] = [f"changed only by someone else ({', '.join(users) or 'another person'}), "
+                                        "not by the assignee, so it is left out"]
+                    return d
+                if out_dev and not not_mine:
+                    who = ", ".join(sorted({v.saved_by for v in out_dev if v.saved_by})) or "the assignee"
+                    cautions.append(f"also has earlier unshipped saves by {who} from before In Progress "
+                                    f"({', '.join(when(v) for v in out_dev)}); they ship with it")
+                if any(v.klass == SYSTEM for v in av.versions):
+                    cautions.append("also saved by a shared or system account; that save ships with it")
+            else:
+                if any(v.klass == SYSTEM for v in av.versions):
+                    review.append("saved by a shared or system account, so it cannot be attributed to this ticket")
+                if any(v.klass == UNKNOWN for v in av.versions):
+                    review.append("some saves carry no author, so they cannot be attributed")
+            if not_mine and not conflicts_by.get(x) and not (independent and review):
                 review.append("none of the pending versions can be placed in this ticket's work")
         for c in conflicts_by.get(x, []):
             d["signals"].append(sig("conflict", c["kind"], 1.0))
@@ -378,35 +471,42 @@ def build_proposal(
             review.append("the developer is not mapped to an Appian user while several people saved changes")
         s = summaries.get(x)
         if s is None:
-            review.append(f"no change summary ({summary_skipped.get(x, 'it could not be read')}), so the change "
-                          "cannot be described")
+            note(f"no change summary ({summary_skipped.get(x, 'it could not be read')}), so the change "
+                 "cannot be described")
         else:
             d["signals"].append(sig("change", s.summary_text, 0.0))
             if s.status == "unavailable":
-                review.append(f"the change could not be read ({s.summary_text})")
-            review += [r for r in s.review_reasons if r not in review]
+                note(f"the change could not be read ({s.summary_text})")
+            for r in s.review_reasons:
+                if r not in review and r not in cautions:
+                    note(r)
         t = d["type"]
-        if t == "DATA_TYPE" and not any("DB scripts" in r for r in review):
-            review.append("custom data type changed; it may need DB scripts")
+        said = review + cautions
+        if t == "DATA_TYPE" and not any("DB scripts" in r for r in said):
+            note("custom data type changed; it may need DB scripts")
         if t == "DATA_STORE":
-            review.append("data store changed; it may need DB scripts")
+            note("data store changed; it may need DB scripts")
         if t == "SITE":
-            review.append("site changed; review its pages and navigation")
-        if t == "CONSTANT" and s is not None and not s.is_new and not any("customization" in r for r in review):
-            review.append("constant changed; it may need an import customization file")
+            note("site changed; review its pages and navigation")
+        if t == "CONSTANT" and s is not None and not s.is_new and not any("customization" in r for r in said):
+            note("constant changed; it may need an import customization file")
         if pend.never_published:
-            review.append("process model was never published; the draft will NOT ship as a published version")
+            note("process model was never published; the draft will NOT ship as a published version")
             d["warnings"].append("draft-only process model: the draft will NOT ship as a published version")
         if x in draft_by:
             d["warnings"].append("unpublished process model changes are newer than the published version and will NOT ship")
         for item in needs_by.get(x, []):
-            review.append(item["reason"])
+            note(item["reason"])
         for item in items_by.get(x, []):
-            review.append(item["reason"])
+            note(item["reason"])
 
         explicit = origin_today == "seed"
         strong = bool(cand and cand.strong)
         text_ok = bool(cand and cand.eligible)
+        # The ticket mentions the object by name or description, without necessarily describing the change.
+        # With user identity that is enough: every pending version is already proven this developer's,
+        # inside this ticket's window, with no conflict (otherwise `review` above would be set).
+        name_match = bool(cand and cand.matched)
         d["strong_text"] = strong
         d["exact"] = explicit and not review
         if review:
@@ -415,20 +515,31 @@ def build_proposal(
         if as_precedent:
             d["tier"], d["reasons"] = AUTO, ["pending and this ticket's"]          # the inheritance rule decides
             return d
-        corroborated = explicit or strong if window_only else explicit or text_ok
+        corroborated = explicit or strong if window_only else explicit or text_ok or name_match
         d["corroborated"] = corroborated
         d["needs_corroboration"] = not corroborated          # a required precedent of an auto object can still supply it
         if corroborated:
             d["tier"] = AUTO
             how = ("named in the ticket and pending" if explicit else
                    "strong text match against the change made in this work" if strong else
-                   "the ticket text matches the change made in this work")
-            d["reasons"] = [f"{how}; every pending version is this ticket's and there is no conflict"]
+                   "the ticket text matches the change made in this work" if text_ok else
+                   "the ticket mentions this object by name or description")
+            if independent:
+                n = len(flags_by.get(x, [])) + len(cautions)
+                d["reasons"] = [f"{how}; changed by the assignee after the ticket went In Progress"
+                                + (f" ({n} flag(s) to look at)" if n else "")]
+            else:
+                d["reasons"] = [f"{how}; every pending version is this ticket's and there is no conflict"]
         elif cand is not None and cand.eligible and window_only:
             d["reasons"] = [f"weak: the ticket matches (score {cand.text_score}) but not strongly, and without user "
                             "identity a strong match is required"]
         elif cand is not None and cand.matched:
-            d["reasons"] = ["text-only evidence: the ticket matches by name or description, not by what changed"]
+            # Only reachable in window_only: with user identity a name match is enough (see name_match).
+            d["reasons"] = ["text-only evidence: the ticket matches by name or description, not by what changed, "
+                            "and without user identity a match on the change itself is required"]
+        elif independent:
+            d["reasons"] = ["changed by the assignee after the ticket went In Progress, but the ticket does not "
+                            "mention it by name or synonym: include it if it belongs to this ticket"]
         else:
             d["reasons"] = ["unexplained: changed in this work, but nothing in the ticket explains it"]
         return d
@@ -503,6 +614,8 @@ def build_proposal(
             "uuid": x, "name": d["name"], "type": d["type"], "tier": d["tier"], "reason": d["reasons"][0],
             "reasons": d["reasons"], "signals": d["signals"], "origin": origin_of(x, d), "confidence": confidence(x, d),
             "change_summary": compact_summary(s), "conflicts": [c["id"] for c in conflicts_by.get(x, [])],
+            "flags": flag_view(x) + [{"code": "caution", "severity": "info", "message": m, "versions": [],
+                                      "other_tickets": [], "claimed_by": []} for m in d.get("cautions", [])],
             "notes": d["notes"], "warnings": d["warnings"],
             **({"required_by": [name_of(q) for q in parents[x]]} if x in parents else {}),
         }
@@ -514,8 +627,8 @@ def build_proposal(
             return
         entries[key] = {"uuid": uuid, "name": name, "type": type_, "tier": tier, "reason": reason, "reasons": [reason],
                         "signals": signals, "origin": "dependent", "confidence": "low", "change_summary": None,
-                        "conflicts": [c["id"] for c in conflicts_by.get(uuid or "", [])], "notes": [], "warnings": [],
-                        **more}
+                        "conflicts": [c["id"] for c in conflicts_by.get(uuid or "", [])], "flags": flag_view(uuid),
+                        "notes": [], "warnings": [], **more}
 
     for r in plan.excluded_dependents:
         extra(r["uuid"], r["name"], r["type"], EXCLUDED, r["reason"], [sig("dependent_of", r.get("dependent_of"), 0.0)])
@@ -528,7 +641,12 @@ def build_proposal(
               [sig("required_but_not_packageable", item.get("kind"), 1.0)], required_by=item.get("required_by"))
     for c in plan.conflict_candidates:
         if not c.get("included"):
-            extra(c["uuid"], c["name"], c["type"], REVIEW, c["reason"], [sig("conflict", "foreign_precedent", 1.0)])
+            if independent:                     # someone else's unshipped change: not this ticket's to ship
+                extra(c["uuid"], c["name"], c["type"], EXCLUDED,
+                      f"{c['reason']}; left out because it is not this ticket's change",
+                      [sig("flag", "foreign_precedent", 0.0)])
+            else:
+                extra(c["uuid"], c["name"], c["type"], REVIEW, c["reason"], [sig("conflict", "foreign_precedent", 1.0)])
     for c in (intent.candidates if intent is not None else []):
         if not c.pending and c.matched and c.uuid not in entries:
             reason = (f"{c.name} is named in the ticket text but has no unshipped changes"
@@ -544,7 +662,7 @@ def build_proposal(
 
     for e in entries.values():                           # the denylist also applies to objects that only appear as context
         pattern = cfg.match(e["name"])
-        if pattern and e["tier"] == AUTO:
+        if pattern and e["tier"] == AUTO and not independent:   # in the final flow it is a caution (see `own`)
             e["tier"], e["reason"], e["reasons"] = REVIEW, f'matches TEST_OBJECT_DENYLIST pattern "{pattern}"', [
                 f'matches TEST_OBJECT_DENYLIST pattern "{pattern}"']
 
@@ -556,4 +674,5 @@ def build_proposal(
     return Proposal(
         mode=attribution.mode, mode_reason=attribution.mode_reason,
         auto=[e for e in ordered if e["tier"] == AUTO], review=[e for e in ordered if e["tier"] == REVIEW],
-        excluded=[e for e in ordered if e["tier"] == EXCLUDED], conflicts=conflicts, warnings=warnings)
+        excluded=[e for e in ordered if e["tier"] == EXCLUDED], conflicts=conflicts, warnings=warnings,
+        flags=flags, independent=independent)

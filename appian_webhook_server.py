@@ -394,6 +394,37 @@ def require_environment_names(envs: Any) -> list[str]:
     return names
 
 
+async def resolve_ledger_env(
+    call: Callable[[str, str, dict[str, Any]], Awaitable[Any]], target_env: str
+) -> tuple[str, str | None]:
+    """The environment a ticket's changes are measured against: its baseline and its shipped history.
+
+    A deploy records what shipped under the environment it went to (a Deployment MCP environment, e.g.
+    `target`). A ticket whose `target_env` is not one of those (the board's old default `default`, a typo)
+    or is the source environment would be measured against an empty history, so versions that already
+    shipped would look pending again. Such a ticket is measured against `DEPLOY_TARGET_ENV` instead.
+
+    Returns `(env, note)`; `note` explains a substitution and is None when the ticket's value is used.
+    When the Deployment MCP cannot be asked, the ticket's value is used unchanged, as before.
+    """
+    try:
+        names = require_environment_names(await call(DEPLOY_MCP, "list_environments", {}))
+    except DryRunViolation:
+        raise  # a guard trip is a bug, never an "unavailable" deployment MCP
+    except Exception as exc:  # noqa: BLE001 - unknown environments: keep the ticket's value
+        log.debug("list_environments unavailable while resolving the ledger env: %s", exc)
+        return target_env, None
+    exact = next((n for n in names if n.casefold() == target_env.casefold()), None)
+    if exact and exact.casefold() != SOURCE_ENV.casefold():
+        return exact, None
+    fallback = next((n for n in names if n.casefold() == TARGET_ENV.casefold()), None)
+    if fallback is None:
+        return target_env, None
+    why = "is the source environment" if exact else "is not a deployment environment"
+    return fallback, (f"target_env {target_env!r} {why}; shipped history and baseline are tracked against "
+                      f"{fallback!r} (DEPLOY_TARGET_ENV), where deploys record what shipped")
+
+
 # --------------------------------------------------------------------------- #
 # Application inventory
 # --------------------------------------------------------------------------- #
@@ -735,14 +766,23 @@ def infer_objects_from_text(
     # Subsumption. "task creation process model" matches both Task and
     # PT Create Task; the more specific name is what the ticket meant. A
     # candidate whose words are a strict subset of another's is dropped.
+    #
+    # Except across types the ticket named. "I changed the project recordtype"
+    # matches the Project record type on one token, and PT Create Project on
+    # two ("create" also matches "creation" in a summary about other work), so
+    # the subset rule used to discard the very object the ticket described. A
+    # candidate whose type the ticket explicitly mentions is never superseded by
+    # a candidate of a different type.
     accepted: list[InferenceMatch] = []
     rejected: list[InferenceMatch] = []
     for match, tokens in candidates:
+        type_named = bool(hints) and match.type in hints
         subsumed_by = next(
             (
                 other.name
                 for other, other_tokens in candidates
                 if other.uuid != match.uuid and tokens and tokens < other_tokens
+                and not (type_named and other.type != match.type)
             ),
             None,
         )
@@ -1520,7 +1560,9 @@ class PackagingWorkflow:
         """
         step = self._step(report, "evidence_shadow")
         meta = payload.metadata
-        env = meta.target_env
+        env, env_note = await resolve_ledger_env(self._call, meta.target_env)
+        if env_note:
+            log.info("[%s] %s", report.run_id, env_note)
         try:
             app_uuid = report.application_uuid or ""
             ended_at = parse_ts(payload.timestamp) or _utcnow()
@@ -1536,7 +1578,7 @@ class PackagingWorkflow:
             attribution = await attribute_changes(
                 ctx, ledger, EVIDENCE_CONFIG, pending, ticket_id=payload.ticket_id, app_uuid=app_uuid,
                 jira_developers=developers, work_started_at=parse_ts(meta.work_started_at), ended_at=ended_at,
-                claims=claims,
+                claims=claims, independent=TIER_CONFIG.independent,
             )
             comparison = compare_with_picks(
                 pending, attribution, {u: {"name": s.name} for u, s in selected.items()}
@@ -1751,8 +1793,11 @@ class PackagingWorkflow:
         counts = data["counts"]
         step.status = "warning" if counts["review"] or counts["conflicts"] or proposal.warnings else "ok"
         step.detail = (
-            f"v2 proposal ({proposal.mode}): {counts['auto']} auto, {counts['review']} review, "
-            f"{counts['excluded']} excluded, {counts['conflicts']} conflict(s); dry run, nothing packaged"
+            f"v2 proposal ({proposal.mode}{', independent tickets' if proposal.independent else ''}): "
+            f"{counts['auto']} auto, {counts['review']} review, {counts['excluded']} excluded, "
+            f"{counts['conflicts']} conflict(s)"
+            + (f", {counts['flags']} flag(s)" if proposal.independent else "")
+            + ("; dry run, nothing packaged" if report.dry_run else "")
         )
         step.data = data
         step.finished_at = _now()
@@ -1779,7 +1824,7 @@ class PackagingWorkflow:
         step.status = "warning"
         step.detail = (
             f"{n_review} review item(s) and {n_conflicts} conflict(s) need a person; nothing was validated, packaged "
-            f"or claimed. POST /runs/{report.run_id}/review to continue"
+            f"or claimed. Use 'Review objects' on the board (or POST /runs/{report.run_id}/review) to continue"
         )
         step.data = {"review": n_review, "conflicts": n_conflicts}
         step.finished_at = _now()
@@ -1844,6 +1889,10 @@ class PackagingWorkflow:
                 details={"proposal": report.proposal and report.proposal.get("counts")})
         await self._step_validate(payload, selected, report)
         rows, shared = self._claim_rows(report, bundle, selected, decisions)
+        if TIER_CONFIG.independent:
+            # Independent tickets: each ticket claims its own versions, and a version another ticket also
+            # claimed (overlapping windows of one developer) does not stop this package; the proposal flags it.
+            shared = set(shared) | {r["object_uuid"] for r in rows}
         app_uuid = report.application_uuid or ""
         # Another ticket may have claimed one of these since the evidence was read (a person took time to
         # review): refuse before anything is created in Appian.
@@ -2586,11 +2635,13 @@ class PackagingWorkflow:
             step.finished_at = _now()
             return
         known = any(n.casefold() == target.casefold() for n in names)
+        fallback = next((n for n in names if n.casefold() == TARGET_ENV.casefold()), None)
         step.status = "ok" if known else "warning"
         step.detail = (
             f"target_env {target!r} is configured"
             if known
             else f"target_env {target!r} is not in the deployment config (known: {', '.join(names) or 'none'})"
+            + (f"; shipped history is tracked against {fallback!r}" if fallback else "")
         )
         step.data = {"environments": names}
         step.finished_at = _now()
@@ -2952,7 +3003,8 @@ class DeploymentWorkflow:
             step.status = "warning"
             listing = "; ".join(f"{d['name'] or d['uuid']}: {d['reason']}" for d in blocking)
             step.detail = (f"{len(blocking)} object(s) changed since packaging, so the deploy is withheld: {listing}. "
-                           "Review them, or POST the deploy again with accept_drift listing their uuids")
+                           "Review them, then use 'Deploy anyway' on the board (or deploy again with "
+                           "accept_drift listing their uuids)")
             return {"pre": pre, "blocked": True, "message": step.detail, "code": "drift_detected"}
         step.status = "warning" if drift else "ok"
         step.detail = (f"{len(drift)} object(s) changed since packaging; accepted" if drift
@@ -3650,7 +3702,9 @@ async def record_in_progress(payload: JiraWebhookPayload, *, dry_run: bool) -> J
             content={"action": "failed", "error_code": error_code_for(exc), "error": str(exc), "ticket_id": payload.ticket_id},
         )
 
-    env = meta.target_env
+    env, env_note = await resolve_ledger_env(workflow._call, meta.target_env)
+    if env_note:
+        log.info("In Progress for %s: %s", payload.ticket_id, env_note)
     ledger = get_ledger(readonly=False)
     configured = EVIDENCE_CONFIG.baseline_for(app_uuid, app_name)
     if configured is not None:
@@ -4036,7 +4090,7 @@ async def environments():
         return {"environments": [], "available": False, "detail": str(exc)}
     # The source environment is never a valid deploy target (the deploy endpoint
     # rejects it), so don't offer it in the picker.
-    names = [n for n in normalize_env_names(result) if n.casefold() != SOURCE_ENV.casefold()]
+    names = [n for n in names if n.casefold() != SOURCE_ENV.casefold()]
     return {"environments": names, "available": True}
 
 
