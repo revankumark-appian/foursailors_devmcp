@@ -1,15 +1,21 @@
 # FourSailors — Appian packaging pipeline
 
-A Jira-webhook-driven Appian deployment pipeline over MCP. A ticket names an
-**application** and one or two **seed objects** a developer touched. The
-orchestrator works out what actually belongs in the deployment package by asking
-Appian what else references those seeds, then builds the package over MCP.
+A Jira-webhook-driven Appian deployment pipeline over MCP. When a ticket moves to
+**In Progress** the orchestrator records the start time and a snapshot of the
+application's objects. When it moves to **Ready for Test** the orchestrator works
+out what belongs in the deployment package from Appian's **version history**: the
+objects the assignee saved after In Progress, checked against the ticket's wording
+(names and synonyms). Objects it is sure about go in automatically, the rest go to a
+person to review, and it builds the package over MCP. The ticket does not have to
+list objects. Deployment to a target environment is a separate, on-demand step.
 
-This repo ships the three core pieces only:
+The main pieces:
 
 | File | What it does |
 | --- | --- |
-| `appian_webhook_server.py` | The **orchestrator**. A FastAPI service that receives the Jira webhook, validates it, runs the 7-step packaging workflow, builds the package over MCP, and — on demand — deploys it to a target environment with an inspect-first auto-fix loop. |
+| `appian_webhook_server.py` | The **orchestrator**. A FastAPI service that receives the Jira webhook, validates it, runs the packaging workflow, builds the package over MCP, and — on demand — deploys it to a target environment with an inspect-first auto-fix loop. |
+| `picker_*.py`, `picker_synonyms.yaml` | The **object picker** the orchestrator uses in `PICKER_MODE=v2`: evidence (`picker_evidence`), change summaries (`picker_diff`), text matching (`picker_intent`), required objects (`picker_graph`), tiers (`picker_tiers`), deploy checks (`picker_deploy`), the SQLite ledger (`picker_ledger`) and the replay harness (`picker_replay`). |
+| `console_config.py`, `console_views.py` | Support for the Appian **Release Console** (user mapping, environments and slim run views). See [Console configuration](#console-configuration). |
 | `appian_mcp_client.py` | The **MCP client** the orchestrator uses. Discovers the MCP servers from `mcp.json`, keeps long-lived stdio sessions, and serializes calls. Imported by the orchestrator. |
 | `mock_jira_app.py` | A **mock Jira board** (web UI). Create a ticket, drag it into *Ready for Test*, and it fires the same webhook a real Jira would. |
 
@@ -19,18 +25,26 @@ This repo ships the three core pieces only:
  mock_jira_app.py            appian_webhook_server.py         appian_mcp_client.py
  (board UI, :8500)  --HTTP-->  (orchestrator, :8000)  --MCP-->  (Appian MCP servers)
    drag a card to                 POST /webhook/jira              dev + deployment
-   "Ready for Test"               runs the 7-step workflow
+   In Progress, then              picks, reviews, packages
+   "Ready for Test"
 ```
 
-The orchestrator's workflow, in order:
+**With `PICKER_MODE=v2`** (and `PICKER_INDEPENDENT_TICKETS=true`, the final flow) the packaging run is:
 
-1. **read_ticket** — application name + seed object names
-2. **resolve_application** — load the app's object inventory
-3. **resolve_seeds** — seed name/UUID → real Appian object
-4. **expand_dependencies** — walk `getObjectDependents` so a changed record type also ships what reads it
-5. **validate_objects** — `validateDesignObject` on the chosen set
-6. **create_package** — `createPackage` (named from the ticket id) + `addPackageObjects`
-7. **check_target_env** — confirm the target environment on the Deployment MCP
+1. **read_ticket** — summary, comments, assignee, and any objects named
+2. **resolve_application** — load the app's object inventory; only objects in it can be packaged
+3. **infer_objects_from_text** — candidates by name. An empty result is not an error in v2
+4. **expand_dependencies** — walk `getObjectDependents` to add objects that reference the candidates
+5. **evidence** (`evidence_shadow`) — find unshipped versions, attribute them to the assignee inside the ticket's window, summarize what changed, match the ticket text, find required precedents
+6. **decide_tiers** — each object becomes auto, review or excluded, with reasons and flags (see [Independent tickets](#independent-tickets-the-final-flow))
+7. **review_gate** — stops as `needs_review` when something needs a person; the board's **Review objects** continues it
+8. **validate_objects** — `validateDesignObject` on the chosen set
+9. **create_package** — `createPackage` (named from the ticket id) + `addPackageObjects`
+10. **write_claims** — record which ticket owns which versions, after the package fully succeeded
+11. **check_target_env** — confirm the target environment on the Deployment MCP
+
+**With `PICKER_MODE` unset (`off`)** the original 7-step workflow runs: read the ticket, resolve the application,
+resolve the seed objects, expand dependencies, validate, create the package and check the target environment.
 
 Packaging stops there. **Deployment is a separate, on-demand step** (see below).
 
