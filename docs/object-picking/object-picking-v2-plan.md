@@ -256,6 +256,62 @@ Each decision stores `signals` (source, value, weight) and a one-line `reason`. 
   - From Phase 5: stops after `decide_tiers`.
   - Always: only `get*`, `list*` and `validate*` Dev MCP tools may be called (enforced by a guard), and **no ledger or claim rows are written**.
 
+### 3.10 Independent tickets: the final flow (as built, v2.2)
+
+`PICKER_INDEPENDENT_TICKETS=true` (default off, needs `PICKER_MODE=v2`) changes how 3.2, 3.7 and 3.8 behave so that each
+ticket is judged only on its own work. With it off, 3.8 stands as written.
+
+**Window and attribution**
+- The window is the ticket's own span, from its latest In Progress event to Ready for Test. The fallbacks to the developer's
+  previous Ready for Test and to the baseline are not used, so a ticket that never went In Progress has no window.
+- A mapped assignee always selects `user_and_window`, however many users have saved in the application. A missing or unmapped
+  developer still selects `window_only`.
+- Each version saved inside the window carries an `in_window` signal, whatever its class, so a claimed version can still be
+  recognised as saved in this ticket's window.
+
+**Tiers** (replaces the 3.8 table in this mode)
+
+| Situation | Tier |
+| --- | --- |
+| The assignee saved it after In Progress and the ticket names it, by name, description or synonym | `auto` |
+| The assignee saved it after In Progress, but the ticket does not mention it | `review` |
+| That version is claimed by another ticket and was saved in this window | `review`, naming the ticket |
+| An `auto` object needs it and the assignee also changed it | `auto` (precedent) |
+| Only someone else changed it, or the assignee only saved it before In Progress, or a claim outside the window | `excluded`, with who and when |
+
+- A text-only match is enough for `auto` when the saves are the assignee's (this replaces the 3.8 "text-only match"
+  review trigger in `user_and_window`). In `window_only` a strong match is still required.
+- An object appears in the proposal only if the assignee saved a version of it in the window, or the ticket names or matches
+  it, or an object needs it. Anything else with unshipped changes (someone else's work, for example) is not listed, not even
+  as `excluded`.
+
+**Flags instead of blockers.** Conflicts no longer block: `conflicts` is empty and the same findings are `flags` on the
+proposal and on each entry (counts include `flags`). Also flags, not review reasons: a test-like name, a data type, data store,
+site or constant change, a process model that was never published (shown with the warning that its draft will not ship), a
+missing change summary, other people's saves on the same object and the assignee's own earlier unshipped saves.
+`POST /runs/{id}/abandon` ends a run waiting for review, replacing the `hold` decision.
+
+**Claims.** Claims are written as shared, so two tickets that both changed a version do not stop each other when claiming. The
+second ticket meets the first ticket's claim in its evidence and goes to `review`.
+
+**Ledger environment.** A ticket whose `target_env` is not a Deployment MCP environment, or is the source, is tracked against
+`DEPLOY_TARGET_ENV`, because deploys record shipped versions under the environment they went to. If `list_environments`
+cannot be read, the ticket's own value is used.
+
+**Corrections to earlier sections**
+- 3.3: `getRecordType` omits `relationships` for a past `version`. Relationships are compared only when both versions
+  report them; otherwise the summary says they were not compared. Before this, every relationship looked newly added.
+- Legacy name inference (step 3): a candidate whose type the ticket names (for example "recordtype") is not superseded by a
+  more specific name of another type.
+
+**Open issues** (read from the code, not all exercised)
+- A shipped object that is later deleted, or removed from the application, becomes a review item on every run until the ledger
+  is cleaned.
+- A never-published process model can be `auto` and claimed, but its draft does not export.
+- `event_id` is read but not used to de-duplicate a retried Ready webhook, so a retry builds a second package.
+- A save made while the In Progress snapshot is being taken is recorded as already there and can be missed.
+- Name matching is sensitive to generic words in an application whose objects share them.
+
 ---
 
 ## 4. Persistence: the ledger
@@ -618,6 +674,11 @@ Results are in `spike-findings.md`. Still unverified, with a safe way to check e
 ---
 
 ## Changelog
+
+**v2.2 (2026-12-11)**
+- **3.10 (new):** the independent-ticket final flow as built (`PICKER_INDEPENDENT_TICKETS`): own window only, a mapped assignee always selects `user_and_window`, new tier table, conflicts become flags, shared claims, ledger environment resolution, `abandon` instead of `hold`.
+- **3.3 and 3.4 corrections:** relationships are not compared across past record type versions; a type named by the ticket protects a candidate from being superseded; a text match is enough for `auto` when the saves are the assignee's.
+- **Open issues** recorded in 3.10.
 
 **v2.1 (2026-11-25)**
 - **Facts:** added single-account reality, export-time capture, process model draft semantics, plugin pin and no exports or inspections (0.6–0.10). New principles 7–9 (2.7–2.9).

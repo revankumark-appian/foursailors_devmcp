@@ -247,7 +247,8 @@ object. An export ships an object whole, so check the flags before shipping.
 
 Two tickets that both changed a version do not stop each other when they claim it: the second ticket sees the version as
 already claimed and sends it to review. Dependents are judged as before: an unchanged dependent of an additive change is
-left out, and a breaking change sends an unchanged dependent to review. Off and shadow modes are unchanged.
+left out, and a breaking change sends an unchanged dependent to review. Off and shadow modes are unchanged. The design notes, the corrections to the original plan and the open issues are in
+`docs/object-picking/object-picking-v2-plan.md`, section 3.10.
 
 ### v2 real runs: review, claims and the ledger
 
