@@ -204,6 +204,37 @@ absent from the JSON in the other modes, so legacy output is unchanged).
   with `package_too_large` (422); if the evidence cannot be read it fails with `evidence_unavailable`
   (502). Shadow mode only warns.
 
+### Independent tickets: the final flow
+
+`PICKER_INDEPENDENT_TICKETS=true`, together with `PICKER_MODE=v2`, judges each ticket only on **its own work**, so
+tickets do not depend on each other.
+
+1. Moving a ticket to **In Progress** records the time and a snapshot of every object's last-modified time. That is the
+   start of the ticket's window. The window runs to Ready for Test, plus `WORK_WINDOW_BUFFER_MINUTES` when no snapshot
+   could be taken. A ticket that never went In Progress has no window (nothing is borrowed from the developer's
+   previous ticket or the baseline), so its saves are left out with that reason.
+2. At **Ready for Test** the candidates are the objects the **assignee** saved after that time. A mapped assignee always
+   means saves are attributed by who made them. A missing or unmapped assignee falls back to `window_only`, which
+   cannot tell who saved, so anyone's save inside the window counts and only a strong text match goes auto. Set the
+   assignee.
+
+| What happened | Tier |
+| --- | --- |
+| The assignee saved it after In Progress and the ticket names it, by name or by synonym (`picker_synonyms.yaml`) | **auto** |
+| The assignee saved it after In Progress, but the ticket does not mention it | **review**, "does not mention it by name or synonym" |
+| That save is already claimed by another ticket | **review**, naming the ticket |
+| An auto object needs it (a required precedent) and the assignee also changed it | **auto** |
+| Only someone else changed it, or the assignee only saved it before In Progress | **excluded**, with the reason and who saved it |
+
+These never change the decision. They are shown as **flags** on the object: a test-like name
+(`TEST_OBJECT_DENYLIST`), a type that may need DB scripts or an import customization file, an unpublished process model
+draft, other people's saves on the same object, and the assignee's own earlier unshipped saves, which ship with the
+object. An export ships an object whole, so check the flags before shipping.
+
+Two tickets that both changed a version do not stop each other when they claim it: the second ticket sees the version as
+already claimed and sends it to review. Dependents are judged as before: an unchanged dependent of an additive change is
+left out, and a breaking change sends an unchanged dependent to review. Off and shadow modes are unchanged.
+
 ### v2 real runs: review, claims and the ledger
 
 With `PICKER_MODE=v2` a real run (no `dry_run`) goes: evidence, tiers, **review gate**, validate, create
@@ -337,11 +368,25 @@ Then open **http://127.0.0.1:8500**.
 
 ### 3. Use it
 
-1. On the board, create a ticket. In **Comments**, describe what you changed in plain English (for example, *"I changed the Project record type by adding a region field"*). You usually don't need to name objects — the orchestrator infers them.
-2. Drag the card into the **Ready for Test** column (or create it straight into that column).
-3. That fires the webhook to the orchestrator, which runs the workflow and shows, on the card, exactly which objects it chose to package and why.
+1. On the board, create a ticket. Set the **Assignee** (it must be in `JIRA_TO_APPIAN_USERS`), and in **Comments** describe what you changed in plain English (for example, *"I changed the Project record type by adding a region field"*). You usually don't need to name objects — the orchestrator infers them. Start the card in **In Progress**, or drag it there, and wait a few seconds for the snapshot.
+2. Make your changes in Appian as the assignee.
+3. Drag the card into the **Ready for Test** column. That fires the webhook to the orchestrator, which runs the workflow and shows, on the card, exactly which objects it chose to package and why.
+4. If anything needs a person the card says **Needs review**: open **Review objects** to see every object with its reason, include or remove them, and continue.
+5. Deploy from the card, choosing the target environment.
 
 The board polls the orchestrator's health, so the top-right pill tells you whether the orchestrator and its MCP servers are up before you start.
+
+Card buttons, and the orchestrator call each one makes:
+
+| Button | What it does |
+| --- | --- |
+| **Review objects** | Lists the proposal (needs your decision, going in automatically, left out), each with its reasons and flags. Submits include and exclude decisions to `POST /runs/{id}/review` |
+| **Comment** / **Re-run** | Adds a comment to the ticket. Comments are read when the ticket is packaged, so Re-run to use them |
+| **Deploy** | `POST /runs/{id}/deploy` to the chosen environment |
+| **Deploy anyway** | Shown when a deploy is withheld because objects changed since packaging: lists them and redeploys with `accept_drift` set to the ones you tick |
+| **Mark shipped** | `POST /ledger/mark-shipped`, for a package that was deployed outside this tool |
+| **Release claims** | `POST /tickets/{id}/release`, frees the ticket's claimed versions |
+| **Reconnect MCP** | `POST /mcp/connect`; shown in the header only when an MCP server is down |
 
 ## Configuration
 
@@ -355,7 +400,8 @@ All optional, set as environment variables before starting the orchestrator:
 | `INVENTORY_PAGE_SIZE` | `100` | Page size used to load object types with more than 100 objects in the app |
 | `PICKER_MODE` | unset (`off`) | `off`: legacy picking. `shadow`: legacy picks plus v2 evidence. `v2`: v2 decides the picks (real runs stop at a review gate when needed). See [Picker mode](#picker-mode-off-shadow-v2) |
 | `PICKER_V2_EVIDENCE` | `false` | Alias for `PICKER_MODE=shadow` when `PICKER_MODE` is unset. See [Change evidence](#change-evidence-shadow-mode) |
-| `TEST_OBJECT_DENYLIST` | `*_test*,*testtt*,*scratch*` | Comma-separated, case-insensitive name patterns; matching objects are excluded from a v2 proposal. Set it empty to turn the list off |
+| `PICKER_INDEPENDENT_TICKETS` | `false` | With `PICKER_MODE=v2`: judge each ticket only on its own In Progress window and the assignee's saves. See [Independent tickets](#independent-tickets-the-final-flow) |
+| `TEST_OBJECT_DENYLIST` | `*_test*,*testtt*,*scratch*` | Comma-separated, case-insensitive name patterns; matching objects are excluded from a v2 proposal (with `PICKER_INDEPENDENT_TICKETS` they are only flagged). Set it empty to turn the list off |
 | `PICKER_DB_PATH` | `state/picker.db` | The picker ledger (SQLite). `state/` is git-ignored |
 | `PICKER_TMP_DIR` | system temp | Where the per-run temp directory for expression files is made (removed after each run) |
 | `PICKER_SUMMARY_MAX_OBJECTS` | `25` | Most pending objects to summarise per run (about two read calls each); the rest are listed as skipped |
@@ -376,7 +422,7 @@ All optional, set as environment variables before starting the orchestrator:
 | `DEV_MCP_SERVER` | `appian-devmcp` | Name of the dev MCP server in `mcp.json` |
 | `DEPLOY_MCP_SERVER` | `appian-deployment` | Name of the deployment MCP server in `mcp.json` |
 | `DEPLOY_SOURCE_ENV` | `source` | Deployment MCP environment to export **from** |
-| `DEPLOY_TARGET_ENV` | `target` | Default deployment environment label (the board picks the actual target) |
+| `DEPLOY_TARGET_ENV` | `target` | Default deployment environment label (the board picks the actual target). A ticket whose `target_env` is not a deployment environment (or is the source) has its baseline and shipped history tracked against this one, because that is where deploys record what shipped |
 | `DEPLOY_MAX_FIX_ITERATIONS` | `3` | Max auto-fix passes when inspection reports missing objects |
 | `DEPLOY_POLL_INTERVAL` | `5` | Seconds between deployment/inspection status polls |
 | `DEPLOY_POLL_TIMEOUT` | `600` | Seconds to wait for an export/inspect/deploy to finish |
@@ -392,6 +438,7 @@ The mock board reads two of its own:
 | `ORCHESTRATOR_URL` | `http://127.0.0.1:8000` | Where the orchestrator is listening |
 | `JIRA_WEBHOOK_TOKEN` | unset | Sent as `X-Webhook-Token` on every call to the orchestrator |
 | `IN_PROGRESS_STATUS` | `in progress` | The column that fires the In Progress event (must match the orchestrator) |
+| `DEPLOY_TARGET_ENV` | `target` | The default **Target env** of a new ticket (same variable as the orchestrator's) |
 
 The board's ticket form has an optional **Assignee**, sent as `metadata.assignee`
 in the format set by `JIRA_USER_ID_FORMAT`. Moving a card into *In Progress*
@@ -474,3 +521,19 @@ then open `http://127.0.0.1:8500/api/health`.
 - **Token on every route.** With `JIRA_WEBHOOK_TOKEN` set, every route needs `X-Webhook-Token` (compared in constant time; a missing and a wrong token get the same 401). Without it the orchestrator is open to any local caller and logs a warning; set `PUBLIC_MODE=true` before exposing it beyond localhost so it cannot start that way. The OpenAPI docs are the one unprotected path, which is why `PUBLIC_MODE` turns them off. Locally, use the **Authorize** button in `/docs` to send the header.
 - **State is mostly in memory.** Tickets on the board are lost on restart. The orchestrator's run history is kept in memory too, except that real runs are also saved in the picker ledger: after a restart the newest 200 come back, and a run waiting for review (`needs_review`) can still be reviewed. A run that was in progress comes back `failed` (`interrupted_by_restart`). Only runs made with `PICKER_MODE=v2` are saved (off and shadow modes write to the ledger exactly as before), and dry runs are never saved.
 - **Packaging and deployment are separate.** Each triggered run creates a real package in the source Appian application (use `?dry_run=true` to iterate on object picking without creating one). Deployment to a target environment is a **manual, on-demand** action (the Deploy button on the board, or `POST /runs/{run_id}/deploy`) — see [Deployment](#deployment).
+
+## Known limits
+
+- **Only objects in the application inventory can be picked.** Types the inventory does not list (for example groups and
+  folders) and objects never added to the application are never packaged, even when the assignee changed them.
+- **Record type relationships are not compared.** The Dev MCP does not return them for a past version, so a
+  relationship-only change shows no summary. Fields, list columns and security are still compared.
+- **A save made while the In Progress snapshot is being taken can be missed.** It is recorded as already there.
+- **Pending means "newer than the last shipped version".** For an object that has shipped, the baseline no longer
+  applies, so a version identical to what shipped creates nothing to package.
+- **One hop.** Packages are exported from `DEPLOY_SOURCE_ENV` and shipped history is tracked per target; a second hop
+  (test to production) is not tracked.
+- **Name matching is generic-word sensitive.** A ticket that says "project" can match any object with "project" in its
+  name that the assignee changed. Use the flags and the review panel.
+- **A mapped assignee is required for per-user attribution.** A missing or mistyped assignee runs in `window_only`
+  mode, where anyone's save inside the window counts.
